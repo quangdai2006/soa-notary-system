@@ -1,0 +1,15 @@
+**/target/
+*.class
+*.jar
+*.war
+*.ear
+*.db
+*.db-journal
+*.log
+soa-notary-data/
+soa-notary-logs/
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

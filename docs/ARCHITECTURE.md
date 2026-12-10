@@ -1,0 +1,4 @@
+# Đặc tả Kiến trúc Phân tán & Máy trạng thái Saga Rollback
+1. **Tầng giao tiếp:** `soa-client` gọi HTTP/1.1 tới `soa-gateway` (gắn `X-Correlation-ID`); `soa-gateway` tra cứu Stub từ `soa-broker` và gọi RMI tới 3 dịch vụ.
+2. **Tầng giao vận tùy biến:** `CustomRMISocketFactory` áp đặt `ConnectTimeout`/`SO_TIMEOUT` và nén luồng GZIP cho `service-storage`.
+3. **Máy trạng thái Saga:** `RESERVED (Fingerprint)` -> `STORED (Storage GZIP)` -> `SIGNED (Notary RSA-2048)` -> `COMMITTED`. Nếu lỗi ở bước bất kỳ, Gateway gọi ngược `storage.compensate(txId)` và `fingerprint.compensate(txId)` trả về `503 COMPENSATED`.
