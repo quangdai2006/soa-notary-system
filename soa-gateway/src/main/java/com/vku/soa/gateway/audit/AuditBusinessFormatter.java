@@ -85,6 +85,26 @@ public final class AuditBusinessFormatter {
                         evt.getTimestampIso(), actorName, actorRole,
                         "Đối chiếu tính toàn vẹn và hiệu lực hồ sơ", docId, receiptNo,
                         "Không hợp lệ", "Chữ ký số của tài liệu không khớp"));
+                case "VERIFY_PENDING_REVIEW" -> businessEvents.add(eventRow(
+                        evt.getTimestampIso(), actorName, actorRole,
+                        "Đối chiếu tính toàn vẹn và hiệu lực hồ sơ", docId, receiptNo,
+                        "Chờ duyệt", "Hồ sơ đang chờ công chứng viên phê duyệt"));
+                case "VERIFY_REJECTED" -> businessEvents.add(eventRow(
+                        evt.getTimestampIso(), actorName, actorRole,
+                        "Đối chiếu tính toàn vẹn và hiệu lực hồ sơ", docId, receiptNo,
+                        "Đã từ chối", "Hồ sơ đã bị công chứng viên từ chối"));
+                case "CERT_APPROVED" -> businessEvents.add(eventRow(
+                        evt.getTimestampIso(), actorName, actorRole,
+                        "Phê duyệt và ký số phát hành chứng thực", docId, receiptNo,
+                        "Thành công", null));
+                case "CERT_REJECTED" -> businessEvents.add(eventRow(
+                        evt.getTimestampIso(), actorName, actorRole,
+                        "Từ chối hồ sơ công chứng", docId, receiptNo,
+                        "Đã từ chối", reason));
+                case "SHARE_CODE_CREATED" -> businessEvents.add(eventRow(
+                        evt.getTimestampIso(), actorName, actorRole,
+                        "Tạo mã chia sẻ hồ sơ cho bên xác minh", docId, receiptNo,
+                        "Thành công", null));
                 case "BATCH_VERIFY" -> businessEvents.add(eventRow(
                         evt.getTimestampIso(), actorName, actorRole,
                         "Đối chiếu hàng loạt hồ sơ", docId, receiptNo,

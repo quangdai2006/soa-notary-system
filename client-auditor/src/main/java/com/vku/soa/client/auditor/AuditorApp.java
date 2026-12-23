@@ -24,7 +24,7 @@ public class AuditorApp {
         // Phien 2: NOTARY_OFFICER (doc lap, chuyen thuc thi thu hoi chung thuc - SoD)
         String notaryClientId = pickOverride("soa.notary.client.id", "SOA_NOTARY_CLIENT_ID", "notary-1");
         String notaryDisplayName = pickOverride("soa.notary.display.name", "SOA_NOTARY_DISPLAY_NAME", "Công chứng viên (notary-1)");
-        String notaryApiKey = pickOverride("soa.notary.api.key", "SOA_NOTARY_API_KEY", "notary-1-v2-key");
+        String notaryApiKey = pickOverride("soa.notary.api.key", "SOA_NOTARY_API_KEY", "");
         ClientConfig notaryConfig = auditorConfig.withIdentity(notaryClientId, notaryDisplayName, notaryApiKey);
 
         SoaHttpClient auditorClient = new SoaHttpClient(auditorConfig);

@@ -36,7 +36,7 @@ public class FingerprintRepository {
                 CREATE TABLE IF NOT EXISTS fingerprints (
                     doc_id TEXT PRIMARY KEY,
                     tx_id TEXT UNIQUE NOT NULL,
-                    sha256_hex TEXT UNIQUE NOT NULL,
+                    sha256_hex TEXT NOT NULL,
                     file_name TEXT NOT NULL,
                     author TEXT NOT NULL,
                     status TEXT NOT NULL,
@@ -48,6 +48,7 @@ public class FingerprintRepository {
             stmt.execute("PRAGMA busy_timeout = 5000");
             stmt.execute(sql);
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_fp_tx_id ON fingerprints(tx_id)");
+            stmt.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_fp_active_sha256 ON fingerprints(lower(sha256_hex)) WHERE status IN ('PENDING', 'COMMITTED', 'RESERVED', 'ISSUED')");
         }
     }
 

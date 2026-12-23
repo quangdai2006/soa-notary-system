@@ -113,6 +113,7 @@ public class VerifierFrame extends JFrame {
         tabs.addTab("Xác minh đơn (Online)", buildOnlineTab());
         tabs.addTab("Xác minh hàng loạt (Batch)", buildBatchTab());
         tabs.addTab("Xác minh Offline (Public Key + CRL)", buildOfflineTab());
+        tabs.addTab("Tra cứu bằng Share Code", buildShareCodeTab());
         add(tabs, BorderLayout.CENTER);
 
         loadLocalCaches();
@@ -841,4 +842,128 @@ public class VerifierFrame extends JFrame {
         String s = v == null ? "" : v;
         return "\"" + s.replace("\"", "\"\"") + "\"";
     }
+
+    private JPanel buildShareCodeTab() {
+        JPanel root = new JPanel(new BorderLayout(8, 8));
+        root.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+        JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
+        top.add(new JLabel("Share Code:"));
+        javax.swing.JTextField codeField = new javax.swing.JTextField(18);
+        JButton lookupBtn = new JButton("Tra cứu");
+        JButton dlBtn = new JButton("Tải bản lưu (Ủy quyền)");
+        dlBtn.setEnabled(false);
+        top.add(codeField);
+        top.add(lookupBtn);
+        top.add(dlBtn);
+
+        javax.swing.JTextArea resultArea = new javax.swing.JTextArea();
+        resultArea.setEditable(false);
+        resultArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
+        resultArea.setText("Nhập mã chia sẻ (ví dụ: SH-XXXX-XXXX) do Requester gửi để tra cứu chứng nhận và tải bản lưu.");
+
+        final String[] lastValidCode = { null };
+        final String[] lastFileName = { "shared_document.bin" };
+
+        lookupBtn.addActionListener(e -> {
+            String code = codeField.getText().trim().toUpperCase();
+            if (code.isEmpty()) {
+                JOptionPane.showMessageDialog(this, "Vui lòng nhập Share Code.", "Thiếu mã", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            lookupBtn.setEnabled(false);
+            dlBtn.setEnabled(false);
+            new javax.swing.SwingWorker<String, Void>() {
+                @Override
+                protected String doInBackground() throws Exception {
+                    String url = client.getConfig().getServerUrl() + "/verify/shared/" + code;
+                    java.net.http.HttpRequest httpReq = java.net.http.HttpRequest.newBuilder()
+                            .uri(java.net.URI.create(url))
+                            .header("X-Api-Key", client.getConfig().getApiKey())
+                            .GET()
+                            .build();
+                    java.net.http.HttpResponse<String> resp = java.net.http.HttpClient.newHttpClient()
+                            .send(httpReq, java.net.http.HttpResponse.BodyHandlers.ofString());
+                    if (resp.statusCode() != 200) {
+                        throw new RuntimeException("HTTP " + resp.statusCode() + ": " + resp.body());
+                    }
+                    return resp.body();
+                }
+
+                @Override
+                protected void done() {
+                    lookupBtn.setEnabled(true);
+                    try {
+                        String body = get();
+                        com.google.gson.JsonObject obj = com.google.gson.JsonParser.parseString(body).getAsJsonObject();
+                        lastValidCode[0] = code;
+                        lastFileName[0] = obj.has("fileName") ? obj.get("fileName").getAsString() : "shared_document.bin";
+                        dlBtn.setEnabled(true);
+                        resultArea.setText(
+                                "=== THÔNG TIN CHỨNG NHẬN (SHARE CODE HỢP LỆ) ===\n"
+                                        + "Share Code     : " + code + "\n"
+                                        + "Mã hồ sơ       : " + obj.get("docId").getAsString() + "\n"
+                                        + "Số chứng thực  : " + obj.get("certificateId").getAsString() + "\n"
+                                        + "Tên tệp        : " + lastFileName[0] + "\n"
+                                        + "Dung lượng     : " + obj.get("fileSizeBytes").getAsLong() + " bytes\n"
+                                        + "SHA-256        : " + obj.get("sha256Hex").getAsString() + "\n"
+                                        + "Trạng thái     : " + obj.get("status").getAsString() + "\n"
+                                        + "Thời điểm cấp  : " + obj.get("timestampIso").getAsString() + "\n"
+                                        + "Mã hết hạn lúc : " + obj.get("expiresAtIso").getAsString() + "\n"
+                        );
+                    } catch (Exception ex) {
+                        lastValidCode[0] = null;
+                        resultArea.setText("Lỗi tra cứu Share Code:\n" + ex.getMessage());
+                    }
+                }
+            }.execute();
+        });
+
+        dlBtn.addActionListener(e -> {
+            if (lastValidCode[0] == null) return;
+            javax.swing.JFileChooser chooser = new javax.swing.JFileChooser();
+            chooser.setSelectedFile(new java.io.File(lastFileName[0]));
+            if (chooser.showSaveDialog(this) != javax.swing.JFileChooser.APPROVE_OPTION) return;
+            java.io.File dest = chooser.getSelectedFile();
+            dlBtn.setEnabled(false);
+            new javax.swing.SwingWorker<Long, Void>() {
+                @Override
+                protected Long doInBackground() throws Exception {
+                    String url = client.getConfig().getServerUrl() + "/verify/shared/" + lastValidCode[0] + "/download";
+                    java.net.http.HttpRequest httpReq = java.net.http.HttpRequest.newBuilder()
+                            .uri(java.net.URI.create(url))
+                            .header("X-Api-Key", client.getConfig().getApiKey())
+                            .GET()
+                            .build();
+                    java.net.http.HttpResponse<java.nio.file.Path> resp = java.net.http.HttpClient.newHttpClient()
+                            .send(httpReq, java.net.http.HttpResponse.BodyHandlers.ofFile(dest.toPath()));
+                    if (resp.statusCode() != 200) {
+                        throw new RuntimeException("HTTP " + resp.statusCode());
+                    }
+                    return java.nio.file.Files.size(dest.toPath());
+                }
+
+                @Override
+                protected void done() {
+                    dlBtn.setEnabled(true);
+                    try {
+                        long bytes = get();
+                        JOptionPane.showMessageDialog(
+                                VerifierFrame.this,
+                                "Đã tải bản lưu thành công!\nĐường dẫn: " + dest.getAbsolutePath() + "\nDung lượng: " + bytes + " bytes",
+                                "Tải thành công",
+                                JOptionPane.INFORMATION_MESSAGE
+                        );
+                    } catch (Exception ex) {
+                        JOptionPane.showMessageDialog(VerifierFrame.this, ex.getMessage(), "Lỗi tải bản lưu", JOptionPane.ERROR_MESSAGE);
+                    }
+                }
+            }.execute();
+        });
+
+        root.add(top, BorderLayout.NORTH);
+        root.add(new JScrollPane(resultArea), BorderLayout.CENTER);
+        return root;
+    }
 }
+

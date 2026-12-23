@@ -21,6 +21,13 @@ public class LedgerEntryDTO implements Serializable {
     private String revokedAtIso;
     private String revokedBy;
     private String revocationReason;
+    private String signerKeyId;
+    private String docCategory = "KHAC";
+    private String workflowStatus = "PENDING_REVIEW";
+    private String reviewedBy;
+    private String reviewedAtIso;
+    private String rejectionReason;
+    private String decisionRefNo;
 
     public LedgerEntryDTO() {}
 
@@ -92,4 +99,18 @@ public class LedgerEntryDTO implements Serializable {
     public void setRevokedBy(String revokedBy) { this.revokedBy = revokedBy; }
     public String getRevocationReason() { return revocationReason; }
     public void setRevocationReason(String revocationReason) { this.revocationReason = revocationReason; }
+    public String getSignerKeyId() { return signerKeyId; }
+    public void setSignerKeyId(String signerKeyId) { this.signerKeyId = signerKeyId; }
+    public String getDocCategory() { return docCategory; }
+    public void setDocCategory(String docCategory) { this.docCategory = docCategory; }
+    public String getWorkflowStatus() { return workflowStatus; }
+    public void setWorkflowStatus(String workflowStatus) { this.workflowStatus = workflowStatus; }
+    public String getReviewedBy() { return reviewedBy; }
+    public void setReviewedBy(String reviewedBy) { this.reviewedBy = reviewedBy; }
+    public String getReviewedAtIso() { return reviewedAtIso; }
+    public void setReviewedAtIso(String reviewedAtIso) { this.reviewedAtIso = reviewedAtIso; }
+    public String getRejectionReason() { return rejectionReason; }
+    public void setRejectionReason(String rejectionReason) { this.rejectionReason = rejectionReason; }
+    public String getDecisionRefNo() { return decisionRefNo; }
+    public void setDecisionRefNo(String decisionRefNo) { this.decisionRefNo = decisionRefNo; }
 }

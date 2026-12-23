@@ -15,5 +15,8 @@ Start-Sleep -Seconds 2
 Start-Process powershell -ArgumentList "-NoExit", "-Command", "java -jar '$ProjectRoot\soa-gateway\target\soa-gateway-1.0.0.jar' $wslIp 1099 $winIp 8080"
 Start-Sleep -Seconds 2
 
-Start-Process javaw -ArgumentList "-jar", "$ProjectRoot\soa-client\target\soa-client-1.0.0.jar", "http://$winIp`:8080"
-Write-Host "[OK] Da mo storage-node-1, soa-gateway va giao dien FlatLaf!" -ForegroundColor Green
+Start-Process javaw -ArgumentList "-jar", "$ProjectRoot\client-requester\target\client-requester-1.0.0.jar"
+Start-Process javaw -ArgumentList "-jar", "$ProjectRoot\client-verifier\target\client-verifier-1.0.0.jar"
+Start-Process javaw -ArgumentList "-jar", "$ProjectRoot\client-auditor\target\client-auditor-1.0.0.jar"
+Start-Process javaw -ArgumentList "-jar", "$ProjectRoot\client-server-console\target\client-server-console-1.0.0.jar"
+Write-Host "[OK] Da mo storage-node-1, soa-gateway va 4 ung dung client!" -ForegroundColor Green

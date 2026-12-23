@@ -56,7 +56,7 @@ public class NotaryRepository {
                     doc_id TEXT NOT NULL,
                     file_name TEXT NOT NULL,
                     author TEXT NOT NULL,
-                    sha256_hex TEXT UNIQUE NOT NULL,
+                    sha256_hex TEXT NOT NULL,
                     rsa_signature TEXT NOT NULL,
                     timestamp_iso TEXT NOT NULL,
                     storage_node_id TEXT NOT NULL
@@ -480,11 +480,20 @@ public class NotaryRepository {
 
     private LedgerEntryDTO mapRow(ResultSet rs) throws SQLException {
         String rawStatus = rs.getString("status");
-        CertificateStatus status = "REVOKED".equalsIgnoreCase(rawStatus)
-                ? CertificateStatus.REVOKED
-                : CertificateStatus.ACTIVE;
+        CertificateStatus status;
+        if ("REVOKED".equalsIgnoreCase(rawStatus)) {
+            status = CertificateStatus.REVOKED;
+        } else if ("PENDING_REVIEW".equalsIgnoreCase(rawStatus)) {
+            status = CertificateStatus.PENDING_REVIEW;
+        } else if ("REJECTED".equalsIgnoreCase(rawStatus)) {
+            status = CertificateStatus.REJECTED;
+        } else if ("ISSUED".equalsIgnoreCase(rawStatus)) {
+            status = CertificateStatus.ISSUED;
+        } else {
+            status = CertificateStatus.ACTIVE;
+        }
 
-        return new LedgerEntryDTO(
+        LedgerEntryDTO dto = new LedgerEntryDTO(
                 rs.getString("certificate_id"),
                 rs.getString("tx_id"),
                 rs.getString("correlation_id"),
@@ -502,5 +511,48 @@ public class NotaryRepository {
                 rs.getString("revoked_by"),
                 rs.getString("revocation_reason")
         );
+        String wf;
+        try { wf = rs.getString("workflow_status"); } catch (SQLException ignored) { wf = null; }
+        if (wf == null || wf.isBlank()) {
+            wf = "REVOKED".equalsIgnoreCase(rawStatus) ? "REVOKED" : "PENDING_REVIEW";
+        }
+        try { dto.setWorkflowStatus(wf); } catch (Throwable ignored) {}
+        try { dto.setReviewedBy(rs.getString("reviewed_by")); } catch (Throwable ignored) {}
+        try { dto.setReviewedAtIso(rs.getString("reviewed_at_iso")); } catch (Throwable ignored) {}
+        try { dto.setRejectionReason(rs.getString("rejection_reason")); } catch (Throwable ignored) {}
+        try { dto.setDecisionRefNo(rs.getString("decision_ref_no")); } catch (Throwable ignored) {}
+        try { dto.setDocCategory(rs.getString("doc_category")); } catch (Throwable ignored) {}
+        return dto;
+    }
+
+    public synchronized boolean approveByCertificateId(String certificateId, String reviewedBy, String decisionRefNo) throws SQLException {
+        String now = java.time.Instant.now().toString();
+        String sql = "UPDATE notary_ledger SET status = 'ACTIVE', workflow_status = 'ISSUED', "
+                + "reviewed_by = ?, reviewed_at_iso = ?, decision_ref_no = ?, rejection_reason = NULL "
+                + "WHERE certificate_id = ? AND workflow_status = 'PENDING_REVIEW'";
+        try (Connection conn = dataSource.getConnection(); java.sql.PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, reviewedBy);
+            ps.setString(2, now);
+            ps.setString(3, decisionRefNo);
+            ps.setString(4, certificateId);
+            return ps.executeUpdate() > 0;
+        }
+    }
+
+    public synchronized boolean rejectByCertificateId(String certificateId, String reviewedBy, String rejectionReason, String decisionRefNo) throws SQLException {
+        String now = java.time.Instant.now().toString();
+        String sql = "UPDATE notary_ledger SET status = 'REJECTED', workflow_status = 'REJECTED', "
+                + "reviewed_by = ?, reviewed_at_iso = ?, rejection_reason = ?, decision_ref_no = ? "
+                + "WHERE certificate_id = ? AND workflow_status = 'PENDING_REVIEW'";
+        try (Connection conn = dataSource.getConnection(); java.sql.PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, reviewedBy);
+            ps.setString(2, now);
+            ps.setString(3, rejectionReason);
+            ps.setString(4, decisionRefNo);
+            ps.setString(5, certificateId);
+            return ps.executeUpdate() > 0;
+        }
     }
 }
+
+

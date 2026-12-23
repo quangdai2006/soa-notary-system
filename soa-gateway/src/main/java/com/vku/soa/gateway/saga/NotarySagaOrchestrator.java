@@ -239,6 +239,7 @@ public class NotarySagaOrchestrator {
                 case REVOKED -> revoked++;
                 case NOT_FOUND -> notFound++;
                 case INVALID_SIGNATURE -> invalidSig++;
+                case PENDING_REVIEW, REJECTED -> { }
             }
 
             String certId = vr.getReceipt() != null ? vr.getReceipt().getCertificateId() : null;
@@ -366,4 +367,15 @@ public class NotarySagaOrchestrator {
     private void log(String msg) {
         System.out.println("[" + LocalTime.now().format(TIME_FMT) + "][SAGA] " + msg);
     }
+
+    public boolean approveCertificate(String certificateId, String reviewedBy, String decisionRefNo) throws Exception {
+        NotaryRemote stub = resolveService(NotaryRemote.SERVICE_NAME, NotaryRemote.class);
+        return stub.approveCertificate(certificateId, reviewedBy, decisionRefNo);
+    }
+
+    public boolean rejectCertificate(String certificateId, String reviewedBy, String rejectionReason, String decisionRefNo) throws Exception {
+        NotaryRemote stub = resolveService(NotaryRemote.SERVICE_NAME, NotaryRemote.class);
+        return stub.rejectCertificate(certificateId, reviewedBy, rejectionReason, decisionRefNo);
+    }
 }
+

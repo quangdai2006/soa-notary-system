@@ -21,6 +21,7 @@
         <module>client-requester</module>
         <module>client-verifier</module>
         <module>client-auditor</module>
+        <module>client-notary-officer</module>
         <module>client-server-console</module>
     </modules>
 

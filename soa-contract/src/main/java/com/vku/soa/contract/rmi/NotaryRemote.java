@@ -49,4 +49,9 @@ public interface NotaryRemote extends PingableServiceRemote, CompensatableRemote
     SignedCrlSnapshotDTO getCrlSnapshot() throws RemoteException;
 
     long countRevoked() throws RemoteException;
+
+    boolean approveCertificate(String certificateId, String reviewedBy, String decisionRefNo) throws RemoteException;
+
+    boolean rejectCertificate(String certificateId, String reviewedBy, String rejectionReason, String decisionRefNo) throws RemoteException;
 }
+

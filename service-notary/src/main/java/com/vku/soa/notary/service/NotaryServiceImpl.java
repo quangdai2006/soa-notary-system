@@ -248,7 +248,13 @@ public class NotaryServiceImpl extends UnicastRemoteObject implements NotaryRemo
 
             VerificationStatus status;
             boolean authentic;
-            if (!sigValid) {
+            if (entry.getStatus() == CertificateStatus.PENDING_REVIEW) {
+                status = VerificationStatus.PENDING_REVIEW;
+                authentic = false;
+            } else if (entry.getStatus() == CertificateStatus.REJECTED) {
+                status = VerificationStatus.REJECTED;
+                authentic = false;
+            } else if (!sigValid) {
                 status = VerificationStatus.INVALID_SIGNATURE;
                 authentic = false;
             } else if (isRevoked) {
@@ -381,5 +387,23 @@ public class NotaryServiceImpl extends UnicastRemoteObject implements NotaryRemo
 
     private void log(String msg) {
         System.out.println("[" + LocalTime.now().format(TIME_FMT) + "][" + nodeId + "] " + msg);
+    }
+
+    @Override
+    public boolean approveCertificate(String certificateId, String reviewedBy, String decisionRefNo) throws RemoteException {
+        try {
+            return repository.approveByCertificateId(certificateId, reviewedBy, decisionRefNo);
+        } catch (Exception e) {
+            throw new RemoteException("Loi duyet ho so: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public boolean rejectCertificate(String certificateId, String reviewedBy, String rejectionReason, String decisionRefNo) throws RemoteException {
+        try {
+            return repository.rejectByCertificateId(certificateId, reviewedBy, rejectionReason, decisionRefNo);
+        } catch (Exception e) {
+            throw new RemoteException("Loi tu choi ho so: " + e.getMessage(), e);
+        }
     }
 }

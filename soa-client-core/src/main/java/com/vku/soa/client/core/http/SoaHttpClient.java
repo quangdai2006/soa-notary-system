@@ -125,14 +125,31 @@ public class SoaHttpClient {
         return info;
     }
 
+    public record ConditionalResult<T>(int httpStatus, String etag, T body, String correlationId) {
+        public boolean isNotModified() { return httpStatus == 304; }
+    }
+
     public SignedCrlSnapshotDTO getCrlSnapshot() throws IOException, InterruptedException, ApiException {
+        return getCrlSnapshotIfModified(null).body();
+    }
+
+    public ConditionalResult<SignedCrlSnapshotDTO> getCrlSnapshotIfModified(String ifNoneMatch)
+            throws IOException, InterruptedException, ApiException {
         String cid = CorrelationIdGenerator.nextId();
-        HttpRequest req = baseBuilder("/revocations/snapshot", cid, true, config.getTimeoutMs())
-                .header("Accept", "application/json")
-                .GET()
-                .build();
-        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        return parseOrThrow(resp, SignedCrlSnapshotDTO.class, cid);
+        HttpRequest.Builder b = baseBuilder("/revocations/snapshot", cid, true, config.getTimeoutMs())
+                .header("Accept", "application/json");
+        if (ifNoneMatch != null && !ifNoneMatch.isBlank()) {
+            b.header("If-None-Match", ifNoneMatch.trim());
+        }
+        HttpResponse<String> resp = httpClient.send(b.GET().build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        String etag = resp.headers().firstValue("ETag").orElse("");
+        String resCid = headerCid(resp.headers(), cid);
+        if (resp.statusCode() == 304) {
+            return new ConditionalResult<>(304, etag, null, resCid);
+        }
+        SignedCrlSnapshotDTO dto = parseOrThrow(resp, SignedCrlSnapshotDTO.class, cid);
+        return new ConditionalResult<>(resp.statusCode(), etag, dto, resCid);
     }
 
     public SignedCrlSnapshotDTO fetchAndCacheCrlSnapshot() throws IOException, InterruptedException, ApiException {
@@ -423,6 +440,87 @@ public class SoaHttpClient {
         respDto.setCertificateId(getStrOrNull(obj, "receiptId"));
         }
         return respDto;
+    }
+
+    public PageResponse<LedgerEntryDTO> getNotaryQueue(String status, int page, int size)
+            throws IOException, InterruptedException, ApiException {
+        StringJoiner q = new StringJoiner("&", "?", "");
+        q.setEmptyValue("");
+        addParam(q, "status", status == null || status.isBlank() ? "PENDING_REVIEW" : status);
+        addParam(q, "page", String.valueOf(Math.max(page, 0)));
+        addParam(q, "size", String.valueOf(Math.max(size, 1)));
+
+        String cid = CorrelationIdGenerator.nextId();
+        HttpRequest req = baseBuilder("/notary/queue" + q, cid, true, config.getTimeoutMs())
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        return parseTypeOrThrow(resp, LEDGER_PAGE_TYPE, cid);
+    }
+
+    public JsonObject approveCertificate(String docId) throws IOException, InterruptedException, ApiException {
+        String cid = CorrelationIdGenerator.nextId();
+        HttpRequest req = baseBuilder("/certificates/" + encodePath(docId.trim()) + "/approve",
+                        cid, true, config.getTimeoutMs())
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw toApiException(resp.statusCode(), resp.body(), headerCid(resp.headers(), cid));
+        }
+        return JsonParser.parseString(resp.body()).getAsJsonObject();
+    }
+
+    public JsonObject rejectCertificate(String docId, String reason) throws IOException, InterruptedException, ApiException {
+        String cid = CorrelationIdGenerator.nextId();
+        String body = GSON.toJson(Map.of("reason", reason.trim()));
+        HttpRequest req = baseBuilder("/certificates/" + encodePath(docId.trim()) + "/reject",
+                        cid, true, config.getTimeoutMs())
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw toApiException(resp.statusCode(), resp.body(), headerCid(resp.headers(), cid));
+        }
+        return JsonParser.parseString(resp.body()).getAsJsonObject();
+    }
+
+    public JsonObject createShareToken(String docId, int ttlMinutes, int maxUses, String note)
+            throws IOException, InterruptedException, ApiException {
+        String cid = CorrelationIdGenerator.nextId();
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("ttlMinutes", ttlMinutes);
+        payload.put("maxUses", maxUses);
+        if (note != null && !note.isBlank()) payload.put("note", note.trim());
+
+        HttpRequest req = baseBuilder("/documents/" + encodePath(docId.trim()) + "/share-token",
+                        cid, true, config.getTimeoutMs())
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(payload), StandardCharsets.UTF_8))
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw toApiException(resp.statusCode(), resp.body(), headerCid(resp.headers(), cid));
+        }
+        return JsonParser.parseString(resp.body()).getAsJsonObject();
+    }
+
+    public JsonObject verifyShared(String shareCode) throws IOException, InterruptedException, ApiException {
+        String cid = CorrelationIdGenerator.nextId();
+        HttpRequest req = baseBuilder("/verify/shared/" + encodePath(shareCode.trim()), cid, true, config.getTimeoutMs())
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw toApiException(resp.statusCode(), resp.body(), headerCid(resp.headers(), cid));
+        }
+        return JsonParser.parseString(resp.body()).getAsJsonObject();
     }
 
     public ClusterSnapshotDTO getClusterSnapshot() throws IOException, InterruptedException, ApiException {

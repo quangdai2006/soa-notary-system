@@ -118,7 +118,7 @@ public class AuditorFrame extends JFrame {
         add(buildHeader(), BorderLayout.NORTH);
 
         tabs.addTab("Sổ đăng ký hồ sơ (AUDITOR)", buildLedgerTab());
-        tabs.addTab("Thu hồi chứng thực (NOTARY_OFFICER)", buildRevokeTab());
+        // tabs.addTab("Thu hồi chứng thực (NOTARY_OFFICER)", buildRevokeTab());
         tabs.addTab("Nhật ký Kiểm toán (AUDITOR)", buildAuditTab());
         tabs.addTab("Danh sách thu hồi CRL (AUDITOR)", buildCrlTab());
         tabs.addChangeListener(e -> updateHeaderForActiveTab());
@@ -160,15 +160,9 @@ public class AuditorFrame extends JFrame {
     }
 
     private void updateHeaderForActiveTab() {
-        if (tabs.getSelectedIndex() == TAB_REVOKE) {
-            roleBadge.setText("NOTARY_OFFICER");
-            roleBadge.setBackground(new Color(74, 63, 155));
-            userLabel.setText(notaryConfig.getDisplayName() + " (" + notaryConfig.getClientId() + ")  |  " + notaryConfig.getServerUrl());
-        } else {
-            roleBadge.setText("AUDITOR");
-            roleBadge.setBackground(new Color(180, 75, 25));
-            userLabel.setText(auditorConfig.getDisplayName() + " (" + auditorConfig.getClientId() + ")  |  " + auditorConfig.getServerUrl());
-        }
+        roleBadge.setText("AUDITOR");
+        roleBadge.setBackground(new Color(180, 75, 25));
+        userLabel.setText(auditorConfig.getDisplayName() + " (" + auditorConfig.getClientId() + ")  |  " + auditorConfig.getServerUrl());
     }
 
     private JPanel buildLedgerTab() {
@@ -216,7 +210,7 @@ public class AuditorFrame extends JFrame {
         JButton openAuditBtn = new JButton("Xem Nhật ký nghiệp vụ (CID)");
         JButton sendToRevokeBtn = new JButton("Chuyển sang tab Thu hồi (NOTARY_OFFICER)");
         leftBtns.add(openAuditBtn);
-        leftBtns.add(sendToRevokeBtn);
+        // leftBtns.add(sendToRevokeBtn);
 
         JPanel pagingRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 2));
         pagingRow.add(prevBtn);

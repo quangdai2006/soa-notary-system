@@ -236,7 +236,60 @@ public class RequesterFrame extends JFrame {
         actions.add(headBtn);
         actions.add(downloadBtn);
         actions.add(saveReceiptBtn);
+        JButton shareBtn = new JButton("Tạo mã chia sẻ (Share Code)");
         actions.add(detailBtn);
+        actions.add(shareBtn);
+        shareBtn.addActionListener(e -> {
+            int row = docsTable.getSelectedRow();
+            if (row < 0) {
+                JOptionPane.showMessageDialog(this, "Vui lòng chọn một hồ sơ trong bảng trước.", "Chưa chọn hồ sơ", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            String docId = String.valueOf(docsTable.getValueAt(row, 0));
+            shareBtn.setEnabled(false);
+            new javax.swing.SwingWorker<String, Void>() {
+                @Override
+                protected String doInBackground() throws Exception {
+                    String url = client.getConfig().getServerUrl() + "/documents/" + docId + "/share-token";
+                    java.net.http.HttpRequest httpReq = java.net.http.HttpRequest.newBuilder()
+                            .uri(java.net.URI.create(url))
+                            .header("X-Api-Key", client.getConfig().getApiKey())
+                            .header("Content-Type", "application/json")
+                            .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{\"ttlSeconds\":900}"))
+                            .build();
+                    java.net.http.HttpResponse<String> resp = java.net.http.HttpClient.newHttpClient()
+                            .send(httpReq, java.net.http.HttpResponse.BodyHandlers.ofString());
+                    if (resp.statusCode() != 200) {
+                        throw new RuntimeException("HTTP " + resp.statusCode() + ": " + resp.body());
+                    }
+                    return resp.body();
+                }
+
+                @Override
+                protected void done() {
+                    shareBtn.setEnabled(true);
+                    try {
+                        String body = get();
+                        com.google.gson.JsonObject obj = com.google.gson.JsonParser.parseString(body).getAsJsonObject();
+                        String code = obj.get("shareCode").getAsString();
+                        String exp = obj.get("expiresAtIso").getAsString();
+                        java.awt.Toolkit.getDefaultToolkit().getSystemClipboard()
+                                .setContents(new java.awt.datatransfer.StringSelection(code), null);
+                        JOptionPane.showMessageDialog(
+                                RequesterFrame.this,
+                                "Đã tạo mã chia sẻ cho " + docId + " (đã tự copy vào clipboard):\n\n"
+                                        + "Mã chia sẻ: " + code + "\n"
+                                        + "Hết hạn lúc: " + exp + " (15 phút)\n\n"
+                                        + "Gửi mã này cho Verifier để tra cứu và tải bản lưu có ủy quyền.",
+                                "Mã chia sẻ (Share Code)",
+                                JOptionPane.INFORMATION_MESSAGE
+                        );
+                    } catch (Exception ex) {
+                        JOptionPane.showMessageDialog(RequesterFrame.this, ex.getMessage(), "Lỗi tạo mã chia sẻ", JOptionPane.ERROR_MESSAGE);
+                    }
+                }
+            }.execute();
+        });
 
         JPanel paging = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 2));
         paging.add(prevPageBtn);
@@ -564,3 +617,4 @@ public class RequesterFrame extends JFrame {
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
     }
 }
+
