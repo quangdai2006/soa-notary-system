@@ -1,4 +1,4 @@
-# SOA Notary System — API Specification v2.0
+# SOA Notary System — API Specification v2.1
 
 **Base URL (Tailscale testbed):** `http://100.106.146.24:8080`
 **API Prefix:** `/api/v2`
@@ -48,6 +48,8 @@
 |  (1) PUBLISH: registerService()  |<-+-[service-notary] (ledger.db+RSA)  |
 +----------------------------------+  +-----------------------------------+
 
+```
+
 ### 1.2 Headers chuẩn
 
 | Header | Chiều | Bắt buộc | Mô tả |
@@ -55,17 +57,18 @@
 | `X-Api-Key` | Request | Có (trừ route `Public`) | Khóa định danh client. Server chỉ lưu bản băm SHA-256 của key để ánh xạ `(clientId, role)`. **Không** truyền qua query string SSE. |
 | `X-Client-ID` | Request | Khuyến nghị | Đối chiếu với `clientId` gắn với `X-Api-Key`. Lệch trả `403 CLIENT_ID_MISMATCH`. |
 | `X-Correlation-ID` | Req / Resp | Tùy chọn | Mã truy vết đầu-cuối (`CID-XXXXXXXX`). Server tự sinh nếu thiếu và trả lại trong header + JSON + log audit. |
-| `X-Transaction-ID` | Response | Khi chạy Saga | Mã giao dịch Saga (`TX-XXXXXXXX`). |
-| `X-Client-Version` | Request | Tùy chọn | Phiên bản client (ví dụ `2.0.0`). Server trả kèm `X-Server-API-Version: 2.0`. |
+| `X-Transaction-ID` | Response | **Đã gỡ ở v2.1** | Không còn trả trên endpoint nghiệp vụ. Mã `txId` nội bộ chỉ còn trong `GET /api/v2/admin/traces/{correlationId}` (`ADMIN`). |
+| `X-Client-Version` | Request | Tùy chọn | Phiên bản client (ví dụ `2.1.0`). Server trả kèm `X-Server-API-Version: 2.1`. |
 
 ### 1.3 Vai trò & Ma trận RBAC
 
-| Vai trò (`ClientRole`) | Thành viên phụ trách | Module UI | Tóm tắt quyền |
+| Vai trò (`ClientRole`) | Thành viên phụ trách | Module UI | Tóm tắt quyền (v2.1 — SoD & Least Privilege) |
 | :--- | :--- | :--- | :--- |
 | `REQUESTER` | `hoangdesamac` | `client-requester` | Nộp tài liệu, xem danh sách/chi tiết/biên lai & tải tệp **của chính mình**, đọc CRL snapshot. |
 | `VERIFIER` | `Phuc20` | `client-verifier` | Đọc CRL snapshot, xác minh online/batch, tải biên lai & tệp gốc để đối chiếu. |
-| `AUDITOR` | `Trần Thanh Quý` | `client-auditor` | Đọc CRL snapshot, tra cứu `ledger` (lọc/phân trang), xem `audit/{correlationId}`, xem/tải biên lai & tệp, thu hồi chứng thư (`REVOKED`). |
-| `ADMIN` | `Đinh Quang Đại` | `client-server-console` | Đọc `cluster`, SSE `events`, `ledger`/`audit` vận hành, tải/xem tài liệu kiểm tra sự cố, bật hook ép lỗi Saga 503 khi `chaos.enabled=true`. |
+| `NOTARY_OFFICER` | `notary-1` (`notary-1-v2-key`) | *(Mới ở v2.1)* | Thực hiện thu hồi chứng thư (`POST /api/v2/certificates/{receiptId}/revoke`). Tách khỏi `AUDITOR` để bảo đảm nguyên tắc SoD. |
+| `AUDITOR` | `Trần Thanh Quý` | `client-auditor` | **Chỉ đọc/kiểm toán:** tra cứu `ledger`, xem `audit/{correlationId}` (bản nghiệp vụ tiếng Việt sạch), xem/tải biên lai & tệp. Gọi `/revoke` trả `403`. |
+| `ADMIN` | `Đinh Quang Đại` | `client-server-console` | **Chỉ vận hành & kỹ thuật:** `admin/cluster`, SSE `admin/events`, **`admin/traces/{correlationId}`** (raw `AuditEventDTO` + `SagaTraceDTO`). Bị chặn `403` khi gọi `download`, `ledger`, `documents/{docId}`, `audit/{correlationId}`. Hook chaos mặc định trả `404`. |
 
 > **Quy tắc mã lỗi xác thực:** Thiếu hoặc sai `X-Api-Key` trên route cần xác thực -> `401 UNAUTHORIZED`. Key hợp lệ nhưng sai vai trò / lệch `X-Client-ID` / không phải chủ sở hữu tài liệu (với `REQUESTER`) -> `403 FORBIDDEN`. Riêng route `Public`, nếu thiếu hoặc gửi sai `X-Api-Key` / `Authorization`, server vẫn trả `200 OK` bản rút gọn thay vì `401`.
 
@@ -104,7 +107,7 @@ Mã trạng thái HTTP chuẩn: `200`, `201`, `400`, `401`, `403`, `404`, `409`,
 ```json
 {
   "status": "UP",
-  "apiVersion": "2.0",
+  "apiVersion": "2.1",
   "timestampIso": "2026-12-22T10:00:00Z"
 }
 ```
@@ -157,30 +160,22 @@ Mã trạng thái HTTP chuẩn: `200`, `201`, `400`, `401`, `403`, `404`, `409`,
 - **Cấu hình giới hạn multipart ở Jetty (Javalin 6.3.0):** đặt trần Jetty cao hơn nhẹ so với 50 MiB (ví dụ `52 MB` cho file / `55 MB` cho request) để Gateway tự cắt đúng mốc `52428800` bytes ngay trong lúc stream và trả JSON `413 PAYLOAD_TOO_LARGE`; đồng thời bắt/ánh xạ mọi exception vượt trần của Jetty sang `413 PAYLOAD_TOO_LARGE` thay vì để lọt `500`.
 - Luồng xử lý: stream `InputStream` -> `DigestInputStream` (SHA-256) + tệp tạm theo `docId` -> `service-fingerprint.reserveHashDigest(...)` (chỉ hash + metadata) -> `service-storage` ghi chunk `512 KB` qua `GzipSocket` -> `service-notary.signAndRecordV2(...)` -> `service-fingerprint.commitHash(...)` -> xóa tệp tạm trong `finally`.
 - Phản hồi:
-  - `201 Created`:
+  - `201 Created` *(v2.1: response phẳng nghiệp vụ — đã lược `txId`, `sagaTrace`, `storageNodeId`, `storage`, `certificateId`)*:
     ```json
     {
-      "status": "COMMITTED",
-      "txId": "TX-12345678",
-      "correlationId": "CID-A1B2C3D4",
+      "docId": "DOC-40323773",
+      "receiptId": "CERT-0927FA37",
+      "notarialNo": "CERT-0927FA37",
+      "signerKeyId": "C8C0C32594E2E853",
+      "fileName": "bao-cao.pdf",
+      "author": "hoangdesamac",
       "ownerClientId": "hoangdesamac",
       "fileSizeBytes": 31457280,
-      "elapsedMs": 1420,
-      "receipt": {
-        "certificateId": "CERT-8F12A3BC",
-        "docId": "DOC-44C910AA",
-        "fileName": "bao-cao.pdf",
-        "author": "hoangdesamac",
-        "sha256Hex": "<64-hex>",
-        "rsaSignatureBase64": "<Base64>",
-        "timestampIso": "2026-12-22T10:01:00Z",
-        "storageNodeId": "storage-node-1"
-      },
-      "storage": {
-        "storageNodeId": "storage-node-1",
-        "byteSize": 31457280
-      },
-      "sagaTrace": ["STEP_1_FINGERPRINT_RESERVED: ...", "..."]
+      "sha256": "<64-hex>",
+      "rsaSignatureBase64": "<Base64>",
+      "summaryStatus": "ISSUED",
+      "statusLabel": "Đã tiếp nhận và cấp chứng thực",
+      "submittedAt": "2026-12-23T02:25:33.637498284Z"
     }
     ```
   - `409 Conflict`: `DUPLICATE_HASH` (tài liệu đã tồn tại trong chỉ mục).
@@ -191,10 +186,10 @@ Mã trạng thái HTTP chuẩn: `200`, `201`, `400`, `401`, `403`, `404`, `409`,
 - Query params: `status` (`ACTIVE` | `REVOKED`), `page` (mặc định `0`), `size` (mặc định `20`, tối đa `100`).
 - Chỉ trả các bản ghi có `ownerClientId == caller.clientId` dưới dạng `PageResponse<LedgerEntryDTO>`.
 
-#### `GET /api/v2/documents/{docId}` — *`REQUESTER` (chỉ chủ sở hữu) | `AUDITOR` | `ADMIN`*
+#### `GET /api/v2/documents/{docId}` — *`REQUESTER` (chỉ chủ sở hữu) | `AUDITOR`* *(v2.1: `ADMIN` nhận `403`)*
 - Trả `200 OK` (`LedgerEntryDTO`), `403 FORBIDDEN_OWNER` nếu Requester truy cập tệp người khác, `404 NOT_FOUND` nếu không tồn tại.
 
-#### `HEAD /api/v2/documents/{docId}/download` & `GET /api/v2/documents/{docId}/download` — *`REQUESTER` (chỉ chủ sở hữu) | `VERIFIER` | `AUDITOR` | `ADMIN`*
+#### `HEAD /api/v2/documents/{docId}/download` & `GET /api/v2/documents/{docId}/download` — *`REQUESTER` (chỉ chủ sở hữu) | `VERIFIER` | `AUDITOR`* *(v2.1: `ADMIN` nhận `403`)*
 - Gateway tra cứu `storageNodeId` từ sổ cái rồi định tuyến thẳng tới đúng node lưu trữ (qua `ServiceBrokerRemote.lookupServiceById`), đọc stream theo mảnh `512 KB`.
 - Response headers:
   - `Content-Type: application/octet-stream`
@@ -252,7 +247,7 @@ Mã trạng thái HTTP chuẩn: `200`, `201`, `400`, `401`, `403`, `404`, `409`,
 
 ### 2.4 Nhóm Auditor
 
-#### `GET /api/v2/ledger` — *`AUDITOR | ADMIN`*
+#### `GET /api/v2/ledger` — *`AUDITOR`* *(v2.1: `ADMIN` nhận `403`)*
 - Query params: `status` (`ACTIVE` | `REVOKED`), `ownerClientId`, `sha256` (nếu truyền thì kiểm tra regex `^[0-9a-fA-F]{64}$` và chuẩn hóa lowercase, sai trả `400 INVALID_HASH`), `from` (ISO-8601), `to` (ISO-8601), `page` (mặc định `0`), `size` (mặc định `20`, tối đa `100`).
 - Trả `200 OK` (`PageResponse<LedgerEntryDTO>`):
 ```json
@@ -284,40 +279,50 @@ Mã trạng thái HTTP chuẩn: `200`, `201`, `400`, `401`, `403`, `404`, `409`,
 }
 ```
 
-#### `GET /api/v2/audit/{correlationId}` — *`AUDITOR | ADMIN`*
-- Đọc từ vòng đệm + tệp `logs/audit.jsonl` của Gateway. Trả `200 OK`:
+#### `GET /api/v2/audit/{correlationId}` — *`AUDITOR`* *(v2.1: `ADMIN` nhận `403`)*
+- Trả **bản nghiệp vụ tiếng Việt sạch** (đọc từ vòng đệm + `logs/audit.jsonl` của Gateway, tương thích ngược cả log v2.0). Dữ liệu kỹ thuật thô (`AuditEventDTO`, `sagaTrace`, `txId`, `STEP_*`) đã tách sang `GET /api/v2/admin/traces/{correlationId}`.
+- Trả `200 OK`:
 ```json
 {
-  "correlationId": "CID-A1B2C3D4",
+  "trackingCode": "CID-3AA9A692",
   "events": [
     {
-      "timestampIso": "2026-12-22T10:01:00Z",
-      "correlationId": "CID-A1B2C3D4",
-      "clientId": "hoangdesamac",
-      "role": "REQUESTER",
-      "method": "POST",
-      "path": "/api/v2/documents/notarize",
-      "httpStatus": 201,
-      "action": "NOTARIZE_COMMITTED",
-      "detail": "txId=TX-12345678 certId=CERT-8F12A3BC"
+      "time": "2026-12-23T02:25:33.260336700Z",
+      "actorName": "Hệ thống tiếp nhận",
+      "actorRole": "Tự động",
+      "action": "Kiểm tra tính trùng lặp nội dung hồ sơ",
+      "docId": "DOC-40323773",
+      "receiptNo": "CERT-0927FA37",
+      "result": "Thành công",
+      "reason": null
     }
-  ],
-  "sagaTrace": {
-    "txId": "TX-12345678",
-    "correlationId": "CID-A1B2C3D4",
-    "finalState": "COMMITTED",
-    "stepLogs": ["..."]
-  }
+  ]
 }
 ```
 - Trả `404 NOT_FOUND` nếu không có sự kiện nào ứng với `correlationId`.
 
-#### `POST /api/v2/certificates/{certificateId}/revoke` — *`AUDITOR`*
+#### `POST /api/v2/certificates/{receiptId}/revoke` — *`NOTARY_OFFICER`* *(v2.1 SoD: `AUDITOR` nhận `403`)*
 - Body `application/json`: `{ "reason": "Phat hien sai lech thong tin phap ly" }` (bắt buộc, `5–500` ký tự -> `400`).
 - **Idempotent:**
   - Lần đầu thu hồi: chuyển `status = REVOKED`, lưu `revokedAtIso` (UTC `Instant.toString()`), `revokedBy = caller.clientId`, `revocationReason`, tăng nguyên tử `crlVersion`, vô hiệu cache CRL của Gateway, đẩy sự kiện SSE `revocation`, trả `200 OK` (`alreadyRevoked: false`).
   - Gọi lại trên chứng thư đã `REVOKED`: giữ nguyên dấu thời gian và `crlVersion`, trả `200 OK` (`alreadyRevoked: true`).
-  - Không tìm thấy `certificateId`: trả `404 NOT_FOUND`.
+  - Không tìm thấy `receiptId`: trả `404 NOT_FOUND`.
+- Mẫu `200 OK`:
+```json
+{
+  "docId": "DOC-40323773",
+  "receiptId": "CERT-0927FA37",
+  "notarialNo": "CERT-0927FA37",
+  "signerKeyId": "C8C0C32594E2E853",
+  "status": "REVOKED",
+  "statusLabel": "Đã thu hồi hiệu lực",
+  "revokedAtIso": "2026-12-23T02:25:34.072425657Z",
+  "revokedBy": "notary-1",
+  "revocationReason": "Kiem thu tach quyen SoD giai doan 1",
+  "crlVersion": 1,
+  "alreadyRevoked": false
+}
+```
 
 ---
 
@@ -356,10 +361,13 @@ Mã trạng thái HTTP chuẩn: `200`, `201`, `400`, `401`, `403`, `404`, `409`,
 - Các loại `event:`: `snapshot` (gửi ngay khi kết nối), `topology`, `metrics`, `audit`, `revocation`. Gửi dòng chú thích `: ping\n\n` mỗi `10s` để giữ kết nối qua NAT/Tailscale.
 - Fallback: nếu kết nối SSE gián đoạn, `soa-client-core` tự thử reconnect và tạm chuyển sang poll `GET /api/v2/admin/cluster` mỗi `3s`.
 
-#### `POST /api/v2/admin/chaos/saga-fail` — *`ADMIN` + `chaos.enabled=true`*
-- Nếu `chaos.enabled=false` trên cấu hình server -> `403 CHAOS_DISABLED`.
-- Body `application/json`: `{ "mode": "ONCE" | "OFF" }`.
-- Khi bật `"ONCE"`, request `notarize` kế tiếp sẽ kích hoạt `NOTARY_SIGNING_FAILED` (`503`), tự động tắt cờ về `OFF`, và rollback sạch `storage` + `fingerprint`.
+#### `GET /api/v2/admin/traces/{correlationId}` — *`ADMIN`* *(mới ở v2.1)*
+- Trả raw `AuditTrailResponseDTO` (gồm danh sách `AuditEventDTO` gốc và `sagaTrace`: `txId`, `correlationId`, `finalState`, `stepLogs` `STEP_1..STEP_4`) để đội vận hành truy vết sự cố.
+- Các vai trò khác (`AUDITOR`, `REQUESTER`) nhận `403`.
+
+#### `POST /api/v2/admin/chaos/saga-fail` — *Chỉ dev (`ADMIN` + cờ chaos bật)*
+- **Mặc định ở v2.1:** khi `chaos.enabled=false` trên Gateway, route không đăng ký và trả **`404 Not Found`**.
+- Khi bật ở môi trường dev/test: nhận `{ "mode": "ONCE" | "OFF" }`. Chế độ `"ONCE"` ép lỗi `NOTARY_SIGNING_FAILED` (`503`) ở lần `notarize` kế tiếp, tự tắt cờ về `OFF` và rollback sạch `storage` + `fingerprint`.
 
 ---
 

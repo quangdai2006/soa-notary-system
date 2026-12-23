@@ -572,16 +572,15 @@ public class VerifierFrame extends JFrame {
         if (vr.getReceipt() != null) {
             NotaryReceiptDTO r = vr.getReceipt();
             sb.append("\n--- BIÊN LAI ---\n");
-            sb.append("Certificate ID : ").append(FormatUtils.safe(r.getCertificateId())).append('\n');
+            sb.append("Số chứng thực  : ").append(FormatUtils.safe(r.getCertificateId())).append('\n');
             sb.append("Tên tệp        : ").append(FormatUtils.safe(r.getFileName())).append('\n');
             sb.append("Tác giả        : ").append(FormatUtils.safe(r.getAuthor())).append('\n');
-            sb.append("Thời điểm ký   : ").append(FormatUtils.safe(r.getTimestampIso())).append('\n');
-            sb.append("Storage Node   : ").append(FormatUtils.safe(r.getStorageNodeId())).append('\n');
+            sb.append("Thời điểm cấp  : ").append(FormatUtils.safe(r.getTimestampIso())).append('\n');
         }
         if (vr.getRevocation() != null) {
             sb.append("\n--- THU HỒI ---\n");
             sb.append("Revoked At     : ").append(FormatUtils.safe(vr.getRevocation().getRevokedAtIso())).append('\n');
-            sb.append("Certificate ID : ").append(FormatUtils.safe(vr.getRevocation().getCertificateId())).append('\n');
+            sb.append("Số chứng thực  : ").append(FormatUtils.safe(vr.getRevocation().getCertificateId())).append('\n');
         }
         onlineResultArea.setText(sb.toString());
         onlineResultArea.setCaretPosition(0);
@@ -723,7 +722,7 @@ public class VerifierFrame extends JFrame {
         JFileChooser fc = new JFileChooser();
         fc.setSelectedFile(new File("batch-verify-result.csv"));
         if (fc.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
-        StringBuilder csv = new StringBuilder("clientRef,sha256Hex,verificationStatus,authentic,docId,certificateId,revokedAtIso\n");
+        StringBuilder csv = new StringBuilder("clientRef,sha256Hex,verificationStatus,authentic,docId,receiptId,revokedAtIso\n");
         for (BatchVerifyResponseDTO.ItemResult r : lastBatchResponse.getResults()) {
             csv.append(csvEsc(r.getClientRef())).append(',')
                .append(csvEsc(r.getSha256Hex())).append(',')

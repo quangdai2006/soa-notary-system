@@ -1,14 +1,17 @@
 package com.vku.soa.client.console;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.vku.soa.client.core.config.ClientConfig;
 import com.vku.soa.client.core.http.SoaHttpClient;
 import com.vku.soa.client.core.sse.AdminSseClient;
 import com.vku.soa.client.core.util.FormatUtils;
 import com.vku.soa.contract.dto.AuditEventDTO;
+import com.vku.soa.contract.dto.AuditTrailResponseDTO;
 import com.vku.soa.contract.dto.ClusterMetricsDTO;
 import com.vku.soa.contract.dto.ClusterSnapshotDTO;
 import com.vku.soa.contract.dto.RevokeCertificateResponseDTO;
+import com.vku.soa.contract.dto.SagaTraceDTO;
 import com.vku.soa.contract.dto.ServiceNodeInfo;
 import com.vku.soa.contract.dto.TopologyEventDTO;
 
@@ -23,6 +26,7 @@ import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
 import javax.swing.JTextArea;
+import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
 import javax.swing.Timer;
@@ -36,6 +40,8 @@ import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridLayout;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.time.Instant;
@@ -48,6 +54,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public class ServerConsoleFrame extends JFrame {
     private static final Gson GSON = new Gson();
+    private static final Gson PRETTY_GSON = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create();
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss")
             .withZone(ZoneId.systemDefault());
     private static final int MAX_LOG_ROWS = 200;
@@ -93,17 +100,25 @@ public class ServerConsoleFrame extends JFrame {
             new String[]{"Thời điểm", "CID", "Client", "Role", "Path", "Status", "Action", "Detail"}, 0) {
         @Override public boolean isCellEditable(int r, int c) { return false; }
     };
+    private final JTable auditLiveTable = new JTable(auditLiveModel);
+    private final JTabbedPane bottomTabs = new JTabbedPane();
     private final JTextArea sseLogArea = new JTextArea();
 
-    // Chaos control
+    // Admin raw trace lookup (GET /api/v2/admin/traces/{cid})
+    private final JTextField traceCidField = new JTextField(20);
+    private final JButton traceLookupBtn = new JButton("Tra cứu Trace");
+    private final JTextArea traceOutputArea = new JTextArea();
+
+    // Dev-only Chaos control (hidden by default when gateway soa.chaos.enabled=false)
+    private JPanel chaosPanel;
     private boolean chaosEnabled = false;
     private boolean chaosArmed = false;
-    private final JLabel chaosStateLabel = new JLabel("Chaos: đang chờ snapshot từ server...");
+    private final JLabel chaosStateLabel = new JLabel("Chaos Hook: đang chờ snapshot...");
     private final JButton chaosOnceBtn = new JButton("Ép lỗi Saga 503 (ONCE)");
     private final JButton chaosOffBtn = new JButton("Tắt ép lỗi (OFF)");
 
     public ServerConsoleFrame(SoaHttpClient client) {
-        super("SOA Notary - Server Console (" + client.getConfig().getDisplayName() + ")");
+        super("SOA Notary v2.1 - Server Console (" + client.getConfig().getDisplayName() + ")");
         this.client = client;
         this.config = client.getConfig();
 
@@ -119,7 +134,9 @@ public class ServerConsoleFrame extends JFrame {
         add(north, BorderLayout.NORTH);
 
         add(buildCenterSplit(), BorderLayout.CENTER);
-        add(buildChaosPanel(), BorderLayout.SOUTH);
+        chaosPanel = buildChaosPanel();
+        chaosPanel.setVisible(false);
+        add(chaosPanel, BorderLayout.SOUTH);
 
         uiRefreshTimer = new Timer(1000, e -> refreshNodeAges());
         uiRefreshTimer.start();
@@ -232,12 +249,29 @@ public class ServerConsoleFrame extends JFrame {
         JScrollPane nodesScroll = new JScrollPane(nodesTable);
         nodesScroll.setBorder(BorderFactory.createTitledBorder("Danh sách Node cụm (Live từ SSE / Fallback Polling)"));
 
-        JTabbedPane bottomTabs = new JTabbedPane();
+        auditLiveTable.addMouseListener(new MouseAdapter() {
+            @Override public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2) {
+                    int row = auditLiveTable.getSelectedRow();
+                    if (row >= 0) {
+                        Object val = auditLiveModel.getValueAt(row, 1);
+                        String cid = val == null ? "" : val.toString().trim();
+                        if (!cid.isEmpty() && !"-".equals(cid)) {
+                            traceCidField.setText(cid);
+                            bottomTabs.setSelectedIndex(3);
+                            lookupAdminTrace(cid);
+                        }
+                    }
+                }
+            }
+        });
+
         bottomTabs.addTab("Topology Events", new JScrollPane(new JTable(topologyModel)));
-        bottomTabs.addTab("Audit & Revocation Live", new JScrollPane(new JTable(auditLiveModel)));
+        bottomTabs.addTab("Audit & Revocation Live", new JScrollPane(auditLiveTable));
         sseLogArea.setEditable(false);
         sseLogArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         bottomTabs.addTab("Raw SSE Stream Log", new JScrollPane(sseLogArea));
+        bottomTabs.addTab("Truy vết kỹ thuật (Raw Trace)", buildAdminTraceTab());
 
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, nodesScroll, bottomTabs);
         split.setDividerLocation(240);
@@ -393,7 +427,7 @@ public class ServerConsoleFrame extends JFrame {
                     if (rev != null) {
                         mCrl.setText("v" + rev.getCrlVersion());
                         prependRow(auditLiveModel, new Object[]{
-                                rev.getRevokedAtIso(), "-", rev.getRevokedBy(), "AUDITOR",
+                                rev.getRevokedAtIso(), "-", rev.getRevokedBy(), "NOTARY_OFFICER",
                                 "/certificates/" + rev.getCertificateId() + "/revoke", 200,
                                 "CRL_REVOKED", "crlV=" + rev.getCrlVersion()
                         });
@@ -444,19 +478,89 @@ public class ServerConsoleFrame extends JFrame {
         }
     }
 
+    private JPanel buildAdminTraceTab() {
+        JPanel p = new JPanel(new BorderLayout(6, 6));
+        p.setBorder(new EmptyBorder(8, 8, 8, 8));
+
+        JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
+        top.add(new JLabel("Correlation ID (CID):"));
+        traceCidField.setToolTipText("Ví dụ: CID-3AA9A692 (hoặc double-click dòng ở tab Audit & Revocation Live)");
+        top.add(traceCidField);
+        top.add(traceLookupBtn);
+        JLabel hint = new JLabel("(Chỉ ADMIN: gọi GET /api/v2/admin/traces/{cid})");
+        hint.setForeground(new Color(95, 102, 112));
+        top.add(hint);
+
+        traceLookupBtn.addActionListener(e -> lookupAdminTrace(traceCidField.getText()));
+        traceCidField.addActionListener(e -> lookupAdminTrace(traceCidField.getText()));
+
+        traceOutputArea.setEditable(false);
+        traceOutputArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        traceOutputArea.setText("Nhập CID để xem raw AuditEventDTO + SagaTraceDTO (STEP_1..STEP_4).\nMẹo: double-click một dòng có CID ở tab 'Audit & Revocation Live'.");
+
+        p.add(top, BorderLayout.NORTH);
+        p.add(new JScrollPane(traceOutputArea), BorderLayout.CENTER);
+        return p;
+    }
+
+    private void lookupAdminTrace(String rawCid) {
+        String cid = rawCid == null ? "" : rawCid.trim();
+        if (cid.isEmpty() || "-".equals(cid)) {
+            traceOutputArea.setText("Vui lòng nhập Correlation ID hợp lệ (ví dụ: CID-3AA9A692).");
+            return;
+        }
+        traceLookupBtn.setEnabled(false);
+        traceOutputArea.setText("Đang truy vấn /api/v2/admin/traces/" + cid + " ...");
+
+        new SwingWorker<AuditTrailResponseDTO, Void>() {
+            @Override protected AuditTrailResponseDTO doInBackground() throws Exception {
+                return client.getAdminTrace(cid);
+            }
+            @Override protected void done() {
+                traceLookupBtn.setEnabled(true);
+                try {
+                    AuditTrailResponseDTO trail = get();
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("=== ADMIN TECHNICAL TRACE: ").append(FormatUtils.safe(trail.getCorrelationId())).append(" ===\n");
+                    SagaTraceDTO st = trail.getSagaTrace();
+                    if (st != null) {
+                        sb.append("TX ID       : ").append(FormatUtils.safe(st.getTxId())).append('\n');
+                        sb.append("Final State : ").append(FormatUtils.safe(st.getFinalState())).append('\n');
+                        sb.append("Saga Steps  :\n");
+                        if (st.getStepLogs() != null) {
+                            for (String step : st.getStepLogs()) {
+                                sb.append("  - ").append(step).append('\n');
+                            }
+                        }
+                    } else {
+                        sb.append("(Không có SagaTrace gắn với CID này.)\n");
+                    }
+                    sb.append("\n--- Raw JSON ---\n");
+                    sb.append(PRETTY_GSON.toJson(trail));
+                    traceOutputArea.setText(sb.toString());
+                    traceOutputArea.setCaretPosition(0);
+                } catch (Exception ex) {
+                    traceOutputArea.setText("Lỗi tra cứu trace cho '" + cid + "': " + ex.getMessage());
+                }
+            }
+        }.execute();
+    }
+
     private void updateChaosUi(boolean enabled, boolean armed) {
         this.chaosEnabled = enabled;
         this.chaosArmed = armed;
         chaosOnceBtn.setEnabled(enabled);
         chaosOffBtn.setEnabled(enabled && armed);
-        if (!enabled) {
-            chaosStateLabel.setText("Chaos Hook: ĐANG KHÓA trên Gateway (cần SOA_CHAOS_ENABLED=true khi khởi động Gateway)");
-            chaosStateLabel.setForeground(new Color(110, 115, 125));
-        } else if (armed) {
-            chaosStateLabel.setText("Chaos Hook: ĐÃ NẠP ONCE — Giao dịch công chứng kế tiếp sẽ giả lập lỗi ký RSA và rollback HTTP 503!");
+        if (chaosPanel != null) {
+            chaosPanel.setVisible(enabled);
+            revalidate();
+            repaint();
+        }
+        if (armed) {
+            chaosStateLabel.setText("Chaos Hook (DEV): ĐÃ NẠP ONCE — Giao dịch công chứng kế tiếp sẽ giả lập lỗi ký RSA và rollback HTTP 503!");
             chaosStateLabel.setForeground(new Color(195, 55, 25));
         } else {
-            chaosStateLabel.setText("Chaos Hook: SẴN SÀNG (đang ở chế độ OFF bình thường)");
+            chaosStateLabel.setText("Chaos Hook (DEV): SẴN SÀNG (đang ở chế độ OFF bình thường)");
             chaosStateLabel.setForeground(new Color(24, 125, 70));
         }
     }

@@ -57,7 +57,7 @@ public class RequesterFrame extends JFrame {
     private final JLabel fileSizeLabel = new JLabel("Kích thước: -");
     private final JTextField authorField = new JTextField();
     private final JButton chooseFileBtn = new JButton("Chọn tệp...");
-    private final JButton notarizeBtn = new JButton("Gửi công chứng (Multipart Streaming)");
+    private final JButton notarizeBtn = new JButton("Nộp hồ sơ & Cấp chứng thực");
     private final JButton saveLastReceiptBtn = new JButton("Lưu biên lai (.json)");
     private final JButton copyShaBtn = new JButton("Copy SHA-256");
     private final JButton copyCidBtn = new JButton("Copy CID");
@@ -77,7 +77,7 @@ public class RequesterFrame extends JFrame {
     private final JProgressBar downloadBar = new JProgressBar(0, 100);
     private final JLabel downloadStatusLabel = new JLabel(" ");
     private final DefaultTableModel docsModel = new DefaultTableModel(
-            new String[]{"Doc ID", "Certificate ID", "Tên tệp", "Dung lượng", "Trạng thái", "Storage Node", "Thời điểm", "CID", "SHA-256"}, 0) {
+            new String[]{"Mã hồ sơ", "Số chứng thực", "Tên tệp", "Dung lượng", "Trạng thái", "Thời điểm cấp", "Mã tra cứu (CID)", "SHA-256"}, 0) {
         @Override public boolean isCellEditable(int row, int column) { return false; }
     };
     private final JTable docsTable = new JTable(docsModel);
@@ -86,7 +86,7 @@ public class RequesterFrame extends JFrame {
     private int totalPages = 0;
 
     public RequesterFrame(SoaHttpClient client) {
-        super("SOA Notary - Requester (" + client.getConfig().getDisplayName() + ")");
+        super("SOA Notary v2.1 - Nộp hồ sơ (" + client.getConfig().getDisplayName() + ")");
         this.client = client;
         this.config = client.getConfig();
 
@@ -99,7 +99,7 @@ public class RequesterFrame extends JFrame {
         add(buildHeader(), BorderLayout.NORTH);
 
         JTabbedPane tabs = new JTabbedPane();
-        tabs.addTab("Công chứng tài liệu", buildNotarizeTab());
+        tabs.addTab("Nộp hồ sơ & Cấp chứng thực", buildNotarizeTab());
         tabs.addTab("Tài liệu của tôi & Tải về", buildDocumentsTab());
         add(tabs, BorderLayout.CENTER);
 
@@ -145,7 +145,7 @@ public class RequesterFrame extends JFrame {
         panel.setBorder(new EmptyBorder(12, 14, 12, 14));
 
         JPanel form = new JPanel(new GridBagLayout());
-        form.setBorder(BorderFactory.createTitledBorder("Thông tin tệp công chứng (tối đa 50 MiB, streaming multipart)"));
+        form.setBorder(BorderFactory.createTitledBorder("Thông tin hồ sơ cần cấp chứng thực (tối đa 50 MiB, streaming multipart)"));
         GridBagConstraints g = new GridBagConstraints();
         g.insets = new Insets(5, 6, 5, 6);
         g.fill = GridBagConstraints.HORIZONTAL;
@@ -204,7 +204,7 @@ public class RequesterFrame extends JFrame {
         notarizeResultArea.setEditable(false);
         notarizeResultArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         JScrollPane scroll = new JScrollPane(notarizeResultArea);
-        scroll.setBorder(BorderFactory.createTitledBorder("Kết quả công chứng & Saga Trace"));
+        scroll.setBorder(BorderFactory.createTitledBorder("Kết quả nộp hồ sơ & Biên lai chứng thực"));
 
         panel.add(form, BorderLayout.NORTH);
         panel.add(scroll, BorderLayout.CENTER);
@@ -353,36 +353,24 @@ public class RequesterFrame extends JFrame {
                     StringBuilder sb = new StringBuilder();
                     sb.append("HTTP Status    : ").append(res.httpStatus()).append('\n');
                     sb.append("Correlation ID : ").append(FormatUtils.safe(res.correlationId())).append('\n');
-                    sb.append("TX ID          : ").append(FormatUtils.safe(res.txId())).append('\n');
-
                     if (res.response() != null) {
                         NotarizeResponseDTO body = res.response();
                         sb.append("Trạng thái     : ").append(FormatUtils.safe(body.getStatus())).append('\n');
-                        sb.append("Thời gian xử lý: ").append(body.getElapsedMs()).append(" ms\n");
                         sb.append("Dung lượng     : ").append(FormatUtils.formatBytes(body.getFileSizeBytes())).append('\n');
-                        if (body.getStorage() != null) {
-                            sb.append("Storage Node   : ").append(FormatUtils.safe(body.getStorage().getStorageNodeId())).append('\n');
-                        }
                         if (body.getReceipt() != null) {
                             lastReceipt = body.getReceipt();
                             saveLastReceiptBtn.setEnabled(true);
                             copyShaBtn.setEnabled(true);
-                            sb.append("\n--- BIÊN LAI RSA-2048 ---\n");
-                            sb.append("Certificate ID : ").append(FormatUtils.safe(lastReceipt.getCertificateId())).append('\n');
-                            sb.append("Document ID    : ").append(FormatUtils.safe(lastReceipt.getDocId())).append('\n');
-                            sb.append("File Name      : ").append(FormatUtils.safe(lastReceipt.getFileName())).append('\n');
-                            sb.append("Author         : ").append(FormatUtils.safe(lastReceipt.getAuthor())).append('\n');
-                            sb.append("Timestamp ISO  : ").append(FormatUtils.safe(lastReceipt.getTimestampIso())).append('\n');
+                            sb.append("\n--- BIÊN LAI CHỨNG THỰC (RSA-2048) ---\n");
+                            sb.append("Số chứng thực  : ").append(FormatUtils.safe(lastReceipt.getCertificateId())).append('\n');
+                            sb.append("Mã hồ sơ       : ").append(FormatUtils.safe(lastReceipt.getDocId())).append('\n');
+                            sb.append("Tên tệp        : ").append(FormatUtils.safe(lastReceipt.getFileName())).append('\n');
+                            sb.append("Tác giả        : ").append(FormatUtils.safe(lastReceipt.getAuthor())).append('\n');
+                            sb.append("Thời điểm cấp  : ").append(FormatUtils.safe(lastReceipt.getTimestampIso())).append('\n');
                             sb.append("SHA-256        : ").append(FormatUtils.safe(lastReceipt.getSha256Hex())).append('\n');
-                            sb.append("Signature B64  : ").append(FormatUtils.safe(lastReceipt.getRsaSignatureBase64())).append('\n');
+                            sb.append("Chữ ký RSA B64 : ").append(FormatUtils.safe(lastReceipt.getRsaSignatureBase64())).append('\n');
                         } else {
                             lastReceipt = null;
-                        }
-                        if (body.getSagaTrace() != null && !body.getSagaTrace().isEmpty()) {
-                            sb.append("\n--- SAGA TRACE ---\n");
-                            for (String step : body.getSagaTrace()) {
-                                sb.append("  • ").append(step).append('\n');
-                            }
                         }
                         uploadStatusLabel.setText(res.isSuccess() ? "Thành công (" + body.getStatus() + ")" : "HTTP " + res.httpStatus() + " (" + body.getStatus() + ")");
                         if (res.isSuccess()) {
@@ -404,7 +392,7 @@ public class RequesterFrame extends JFrame {
                     notarizeResultArea.setCaretPosition(0);
                 } catch (Exception ex) {
                     uploadStatusLabel.setText("Lỗi kết nối");
-                    notarizeResultArea.setText("Lỗi khi công chứng: " + ex.getMessage());
+                    notarizeResultArea.setText("Lỗi khi nộp hồ sơ: " + ex.getMessage());
                 }
             }
         }.execute();
@@ -434,7 +422,6 @@ public class RequesterFrame extends JFrame {
                                 e.getFileName(),
                                 FormatUtils.formatBytes(e.getFileSizeBytes()),
                                 e.getStatus() != null ? e.getStatus().name() : "",
-                                e.getStorageNodeId(),
                                 e.getTimestampIso(),
                                 e.getCorrelationId(),
                                 FormatUtils.shortHash(e.getSha256Hex())
@@ -538,14 +525,12 @@ public class RequesterFrame extends JFrame {
     private void showEntryDetail(LedgerEntryDTO e) {
         if (e == null) return;
         StringBuilder sb = new StringBuilder();
-        sb.append("Certificate ID : ").append(FormatUtils.safe(e.getCertificateId())).append('\n');
-        sb.append("Document ID    : ").append(FormatUtils.safe(e.getDocId())).append('\n');
-        sb.append("TX ID          : ").append(FormatUtils.safe(e.getTxId())).append('\n');
-        sb.append("Correlation ID : ").append(FormatUtils.safe(e.getCorrelationId())).append('\n');
+        sb.append("Số chứng thực  : ").append(FormatUtils.safe(e.getCertificateId())).append('\n');
+        sb.append("Mã hồ sơ       : ").append(FormatUtils.safe(e.getDocId())).append('\n');
+        sb.append("Mã tra cứu CID : ").append(FormatUtils.safe(e.getCorrelationId())).append('\n');
         sb.append("Tên tệp        : ").append(FormatUtils.safe(e.getFileName())).append('\n');
         sb.append("Dung lượng     : ").append(FormatUtils.formatBytes(e.getFileSizeBytes())).append('\n');
         sb.append("Tác giả        : ").append(FormatUtils.safe(e.getAuthor())).append('\n');
-        sb.append("Storage Node   : ").append(FormatUtils.safe(e.getStorageNodeId())).append('\n');
         sb.append("Trạng thái     : ").append(e.getStatus()).append('\n');
         sb.append("Thời điểm ký   : ").append(FormatUtils.safe(e.getTimestampIso())).append('\n');
         sb.append("SHA-256        : ").append(FormatUtils.safe(e.getSha256Hex())).append('\n');

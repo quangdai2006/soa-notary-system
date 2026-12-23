@@ -1,17 +1,17 @@
 package com.vku.soa.client.auditor;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.vku.soa.client.core.config.ClientConfig;
 import com.vku.soa.client.core.crypto.OfflineCryptoVerifier;
 import com.vku.soa.client.core.http.SoaHttpClient;
 import com.vku.soa.client.core.util.FormatUtils;
-import com.vku.soa.contract.dto.AuditEventDTO;
-import com.vku.soa.contract.dto.AuditTrailResponseDTO;
 import com.vku.soa.contract.dto.LedgerEntryDTO;
 import com.vku.soa.contract.dto.PageResponse;
 import com.vku.soa.contract.dto.PublicKeyInfoDTO;
 import com.vku.soa.contract.dto.RevocationRecordDTO;
 import com.vku.soa.contract.dto.RevokeCertificateResponseDTO;
-import com.vku.soa.contract.dto.SagaTraceDTO;
 import com.vku.soa.contract.dto.SignedCrlSnapshotDTO;
 
 import javax.swing.BorderFactory;
@@ -45,13 +45,21 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class AuditorFrame extends JFrame {
-    private final SoaHttpClient client;
-    private final ClientConfig config;
+    private static final int TAB_LEDGER = 0;
+    private static final int TAB_REVOKE = 1;
+    private static final int TAB_AUDIT = 2;
 
+    private final SoaHttpClient auditorClient;
+    private final SoaHttpClient notaryOfficerClient;
+    private final ClientConfig auditorConfig;
+    private final ClientConfig notaryConfig;
+
+    private final JLabel roleBadge = new JLabel("AUDITOR");
+    private final JLabel userLabel = new JLabel();
     private final JLabel healthBadge = new JLabel("Chưa kiểm tra");
     private final JTabbedPane tabs = new JTabbedPane();
 
-    // Tab 1: Ledger & Revoke
+    // Tab 0: So dang ky ho so (AUDITOR - chi doc)
     private final JComboBox<String> statusCombo = new JComboBox<>(new String[]{"ALL", "ACTIVE", "REVOKED"});
     private final JTextField ownerFilter = new JTextField(10);
     private final JTextField shaFilter = new JTextField(16);
@@ -62,7 +70,7 @@ public class AuditorFrame extends JFrame {
     private final JButton nextBtn = new JButton("Trang sau");
     private final JLabel pageLabel = new JLabel("Trang 0 / 0 (Tổng: 0)");
     private final DefaultTableModel ledgerModel = new DefaultTableModel(
-            new String[]{"Certificate ID", "Doc ID", "Tên tệp", "Dung lượng", "Owner", "Author", "Trạng thái", "Thời điểm ký", "CID", "Revoked At"}, 0) {
+            new String[]{"Số chứng thực", "Mã hồ sơ", "Tên tệp", "Dung lượng", "Người nộp", "Tác giả", "Trạng thái", "Thời điểm cấp", "Mã tra cứu (CID)", "Thời điểm thu hồi"}, 0) {
         @Override public boolean isCellEditable(int r, int c) { return false; }
     };
     private final JTable ledgerTable = new JTable(ledgerModel);
@@ -70,65 +78,71 @@ public class AuditorFrame extends JFrame {
     private int currentPage = 0;
     private int totalPages = 0;
 
-    private final JTextField revokeCertField = new JTextField(16);
-    private final JTextField revokeReasonField = new JTextField(32);
+    // Tab 1: Thu hoi chung thuc (NOTARY_OFFICER - phien API key doc lap)
+    private final JTextField revokeReceiptField = new JTextField(20);
+    private final JTextField revokeReasonField = new JTextField(38);
     private final JLabel reasonCountLabel = new JLabel("0/500");
-    private final JLabel revokeResultLabel = new JLabel("Chọn dòng trong bảng hoặc nhập Certificate ID để thu hồi.");
+    private final JButton revokeBtn = new JButton("Thu hồi hiệu lực chứng thực");
+    private final JTextArea revokeResultArea = new JTextArea(6, 60);
 
-    // Tab 2: Audit Trail
+    // Tab 2: Nhat ky Kiem toan nghiep vu (AUDITOR - GET /api/v2/audit/{cid})
     private final JTextField auditCidField = new JTextField(18);
     private final DefaultTableModel auditModel = new DefaultTableModel(
-            new String[]{"Thời điểm", "Client ID", "Role", "Method", "Path", "Status", "Action", "Detail"}, 0) {
+            new String[]{"Thời điểm", "Người thực hiện", "Vai trò", "Hành động nghiệp vụ", "Mã hồ sơ", "Số chứng thực", "Kết quả", "Lý do"}, 0) {
         @Override public boolean isCellEditable(int r, int c) { return false; }
     };
-    private final JTextArea sagaTraceArea = new JTextArea();
+    private final JTable auditTable = new JTable(auditModel);
+    private final JTextArea auditSummaryArea = new JTextArea();
+    private List<String[]> currentAuditRows = new ArrayList<>();
 
-    // Tab 3: CRL Snapshot
-    private final JLabel crlMetaLabel = new JLabel("Nhấn 'Tải CRL Snapshot mới nhất' để xem.");
+    // Tab 3: Danh sach thu hoi CRL (AUDITOR)
+    private final JLabel crlMetaLabel = new JLabel("Nhấn 'Tải danh sách CRL mới nhất' để xem.");
     private final DefaultTableModel crlModel = new DefaultTableModel(
-            new String[]{"Certificate ID", "Doc ID", "SHA-256", "Revoked At (ISO)"}, 0) {
+            new String[]{"Số chứng thực (receiptId)", "Mã hồ sơ (docId)", "Mã băm SHA-256", "Thời điểm thu hồi"}, 0) {
         @Override public boolean isCellEditable(int r, int c) { return false; }
     };
 
-    public AuditorFrame(SoaHttpClient client) {
-        super("SOA Notary - Auditor (" + client.getConfig().getDisplayName() + ")");
-        this.client = client;
-        this.config = client.getConfig();
+    public AuditorFrame(SoaHttpClient auditorClient, SoaHttpClient notaryOfficerClient) {
+        super("SOA Notary v2.1 - Sổ đăng ký & Kiểm toán (" + auditorClient.getConfig().getDisplayName() + ")");
+        this.auditorClient = auditorClient;
+        this.notaryOfficerClient = notaryOfficerClient;
+        this.auditorConfig = auditorClient.getConfig();
+        this.notaryConfig = notaryOfficerClient.getConfig();
 
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-        setSize(1140, 740);
-        setMinimumSize(new Dimension(940, 600));
+        setSize(1160, 750);
+        setMinimumSize(new Dimension(960, 620));
         setLocationRelativeTo(null);
 
         setLayout(new BorderLayout(8, 8));
         add(buildHeader(), BorderLayout.NORTH);
 
-        tabs.addTab("Sổ cái (Ledger) & Thu hồi", buildLedgerTab());
-        tabs.addTab("Truy vết Audit (CID)", buildAuditTab());
-        tabs.addTab("Bản chụp CRL", buildCrlTab());
+        tabs.addTab("Sổ đăng ký hồ sơ (AUDITOR)", buildLedgerTab());
+        tabs.addTab("Thu hồi chứng thực (NOTARY_OFFICER)", buildRevokeTab());
+        tabs.addTab("Nhật ký Kiểm toán (AUDITOR)", buildAuditTab());
+        tabs.addTab("Danh sách thu hồi CRL (AUDITOR)", buildCrlTab());
+        tabs.addChangeListener(e -> updateHeaderForActiveTab());
         add(tabs, BorderLayout.CENTER);
 
+        updateHeaderForActiveTab();
         SwingUtilities.invokeLater(this::loadLedger);
     }
 
     private JPanel buildHeader() {
         JPanel p = new JPanel(new BorderLayout(12, 4));
         p.setBorder(new EmptyBorder(10, 14, 8, 14));
-        p.setBackground(new Color(252, 244, 240));
+        p.setBackground(new Color(248, 244, 240));
 
         JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
         left.setOpaque(false);
-        JLabel role = new JLabel("AUDITOR");
-        role.setOpaque(true);
-        role.setBackground(new Color(180, 75, 25));
-        role.setForeground(Color.WHITE);
-        role.setFont(role.getFont().deriveFont(Font.BOLD, 12f));
-        role.setBorder(new EmptyBorder(3, 8, 3, 8));
+        roleBadge.setOpaque(true);
+        roleBadge.setForeground(Color.WHITE);
+        roleBadge.setFont(roleBadge.getFont().deriveFont(Font.BOLD, 12f));
+        roleBadge.setBorder(new EmptyBorder(3, 8, 3, 8));
 
-        JLabel user = new JLabel(config.getDisplayName() + " (" + config.getClientId() + ")  |  " + config.getServerUrl());
-        user.setToolTipText("Config: " + config.getLoadedFrom());
-        left.add(role);
-        left.add(user);
+        userLabel.setToolTipText("Config: " + auditorConfig.getLoadedFrom());
+        left.add(roleBadge);
+        left.add(userLabel);
 
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         right.setOpaque(false);
@@ -145,12 +159,24 @@ public class AuditorFrame extends JFrame {
         return p;
     }
 
+    private void updateHeaderForActiveTab() {
+        if (tabs.getSelectedIndex() == TAB_REVOKE) {
+            roleBadge.setText("NOTARY_OFFICER");
+            roleBadge.setBackground(new Color(74, 63, 155));
+            userLabel.setText(notaryConfig.getDisplayName() + " (" + notaryConfig.getClientId() + ")  |  " + notaryConfig.getServerUrl());
+        } else {
+            roleBadge.setText("AUDITOR");
+            roleBadge.setBackground(new Color(180, 75, 25));
+            userLabel.setText(auditorConfig.getDisplayName() + " (" + auditorConfig.getClientId() + ")  |  " + auditorConfig.getServerUrl());
+        }
+    }
+
     private JPanel buildLedgerTab() {
         JPanel panel = new JPanel(new BorderLayout(8, 8));
         panel.setBorder(new EmptyBorder(10, 12, 10, 12));
 
         JPanel filterPanel = new JPanel(new BorderLayout(0, 2));
-        filterPanel.setBorder(BorderFactory.createTitledBorder("Bộ lọc /api/v2/ledger"));
+        filterPanel.setBorder(BorderFactory.createTitledBorder("Bộ lọc Sổ đăng ký hồ sơ (chỉ đọc — /api/v2/ledger)"));
         sizeCombo.setSelectedItem(20);
         fromFilter.setToolTipText("ISO-8601, ví dụ 2026-12-01T00:00:00Z");
         toFilter.setToolTipText("ISO-8601, ví dụ 2026-12-31T23:59:59Z");
@@ -160,13 +186,13 @@ public class AuditorFrame extends JFrame {
         JButton resetBtn = new JButton("Xóa lọc");
         JPanel filterRow1 = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
         filterRow1.add(new JLabel("Trạng thái:")); filterRow1.add(statusCombo);
-        filterRow1.add(new JLabel("Owner:")); filterRow1.add(ownerFilter);
+        filterRow1.add(new JLabel("Người nộp:")); filterRow1.add(ownerFilter);
         filterRow1.add(new JLabel("SHA-256:")); filterRow1.add(shaFilter);
-        filterRow1.add(new JLabel("Size:")); filterRow1.add(sizeCombo);
+        filterRow1.add(new JLabel("Số dòng:")); filterRow1.add(sizeCombo);
 
         JPanel filterRow2 = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
-        filterRow2.add(new JLabel("From:")); filterRow2.add(fromFilter);
-        filterRow2.add(new JLabel("To:")); filterRow2.add(toFilter);
+        filterRow2.add(new JLabel("Từ:")); filterRow2.add(fromFilter);
+        filterRow2.add(new JLabel("Đến:")); filterRow2.add(toFilter);
         filterRow2.add(searchBtn);
         filterRow2.add(resetBtn);
 
@@ -179,56 +205,26 @@ public class AuditorFrame extends JFrame {
             if (e.getValueIsAdjusting()) return;
             LedgerEntryDTO dto = getSelectedLedgerEntry();
             if (dto != null) {
-                revokeCertField.setText(FormatUtils.safe(dto.getCertificateId()));
+                revokeReceiptField.setText(FormatUtils.safe(dto.getCertificateId()));
                 auditCidField.setText(FormatUtils.safe(dto.getCorrelationId()));
             }
         });
         JScrollPane tableScroll = new JScrollPane(ledgerTable);
 
-        JPanel bottom = new JPanel(new BorderLayout(8, 8));
+        JPanel actionRow = new JPanel(new BorderLayout(8, 2));
+        JPanel leftBtns = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
+        JButton openAuditBtn = new JButton("Xem Nhật ký nghiệp vụ (CID)");
+        JButton sendToRevokeBtn = new JButton("Chuyển sang tab Thu hồi (NOTARY_OFFICER)");
+        leftBtns.add(openAuditBtn);
+        leftBtns.add(sendToRevokeBtn);
 
         JPanel pagingRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 2));
-        JButton openAuditBtn = new JButton("Xem chuỗi Audit của dòng chọn");
-        pagingRow.add(openAuditBtn);
         pagingRow.add(prevBtn);
         pagingRow.add(pageLabel);
         pagingRow.add(nextBtn);
 
-        JPanel revokeBox = new JPanel(new GridBagLayout());
-        revokeBox.setBorder(BorderFactory.createTitledBorder("Thu hồi chứng thư (REVOKED - idempotent)"));
-        GridBagConstraints g = new GridBagConstraints();
-        g.insets = new Insets(4, 6, 4, 6);
-        g.fill = GridBagConstraints.HORIZONTAL;
-
-        JButton revokeBtn = new JButton("Thu hồi chứng thư");
-        revokeBtn.setBackground(new Color(190, 50, 40));
-        revokeBtn.setForeground(Color.WHITE);
-        revokeBtn.setFont(revokeBtn.getFont().deriveFont(Font.BOLD));
-
-        g.gridx = 0; g.gridy = 0; g.weightx = 0;
-        revokeBox.add(new JLabel("Certificate ID:"), g);
-        g.gridx = 1; g.weightx = 0.25;
-        revokeBox.add(revokeCertField, g);
-        g.gridx = 2; g.weightx = 0;
-        revokeBox.add(new JLabel("Lý do (5–500 ký tự):"), g);
-        g.gridx = 3; g.weightx = 0.75;
-        revokeBox.add(revokeReasonField, g);
-        g.gridx = 4; g.weightx = 0;
-        revokeBox.add(reasonCountLabel, g);
-        g.gridx = 5;
-        revokeBox.add(revokeBtn, g);
-        g.gridx = 0; g.gridy = 1; g.gridwidth = 6; g.weightx = 1;
-        revokeBox.add(revokeResultLabel, g);
-
-        revokeReasonField.getDocument().addDocumentListener(new DocumentListener() {
-            private void upd() { reasonCountLabel.setText(revokeReasonField.getText().trim().length() + "/500"); }
-            @Override public void insertUpdate(DocumentEvent e) { upd(); }
-            @Override public void removeUpdate(DocumentEvent e) { upd(); }
-            @Override public void changedUpdate(DocumentEvent e) { upd(); }
-        });
-
-        bottom.add(pagingRow, BorderLayout.NORTH);
-        bottom.add(revokeBox, BorderLayout.CENTER);
+        actionRow.add(leftBtns, BorderLayout.WEST);
+        actionRow.add(pagingRow, BorderLayout.EAST);
 
         searchBtn.addActionListener(e -> { currentPage = 0; loadLedger(); });
         resetBtn.addActionListener(e -> {
@@ -242,21 +238,108 @@ public class AuditorFrame extends JFrame {
         });
         prevBtn.addActionListener(e -> { if (currentPage > 0) { currentPage--; loadLedger(); } });
         nextBtn.addActionListener(e -> { if (currentPage + 1 < totalPages) { currentPage++; loadLedger(); } });
-        revokeBtn.addActionListener(e -> runRevoke());
         openAuditBtn.addActionListener(e -> {
             LedgerEntryDTO dto = getSelectedLedgerEntry();
             if (dto == null) {
-                JOptionPane.showMessageDialog(this, "Vui lòng chọn một dòng trong bảng.");
+                JOptionPane.showMessageDialog(this, "Vui lòng chọn một hồ sơ trong bảng.");
                 return;
             }
             auditCidField.setText(FormatUtils.safe(dto.getCorrelationId()));
-            tabs.setSelectedIndex(1);
-            loadAuditTrail();
+            tabs.setSelectedIndex(TAB_AUDIT);
+            loadBusinessAudit();
+        });
+        sendToRevokeBtn.addActionListener(e -> {
+            LedgerEntryDTO dto = getSelectedLedgerEntry();
+            if (dto == null) {
+                JOptionPane.showMessageDialog(this, "Vui lòng chọn một hồ sơ trong bảng.");
+                return;
+            }
+            revokeReceiptField.setText(FormatUtils.safe(dto.getCertificateId()));
+            tabs.setSelectedIndex(TAB_REVOKE);
+            revokeReasonField.requestFocusInWindow();
         });
 
         panel.add(filterPanel, BorderLayout.NORTH);
         panel.add(tableScroll, BorderLayout.CENTER);
-        panel.add(bottom, BorderLayout.SOUTH);
+        panel.add(actionRow, BorderLayout.SOUTH);
+        return panel;
+    }
+
+    private JPanel buildRevokeTab() {
+        JPanel panel = new JPanel(new BorderLayout(10, 10));
+        panel.setBorder(new EmptyBorder(12, 14, 12, 14));
+
+        JPanel notice = new JPanel(new BorderLayout());
+        notice.setBackground(new Color(238, 236, 250));
+        notice.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 4, 0, 0, new Color(74, 63, 155)),
+                new EmptyBorder(10, 12, 10, 12)
+        ));
+        JLabel noticeText = new JLabel(
+                "<html><b>Tách quyền nghiệp vụ (SoD — API v2.1):</b> Tab này sử dụng phiên API key độc lập "
+                        + "<b>" + notaryConfig.getClientId() + " (NOTARY_OFFICER)</b>, hoàn toàn tách khỏi quyền chỉ đọc "
+                        + "<b>" + auditorConfig.getClientId() + " (AUDITOR)</b>. "
+                        + "Nếu gửi yêu cầu thu hồi bằng khóa AUDITOR, server sẽ từ chối HTTP 403.</html>"
+        );
+        notice.add(noticeText, BorderLayout.CENTER);
+
+        JPanel form = new JPanel(new GridBagLayout());
+        form.setBorder(BorderFactory.createTitledBorder("Thu hồi hiệu lực chứng thực (POST /api/v2/certificates/{receiptId}/revoke — idempotent)"));
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(8, 8, 8, 8);
+        g.fill = GridBagConstraints.HORIZONTAL;
+        g.anchor = GridBagConstraints.WEST;
+
+        revokeBtn.setBackground(new Color(185, 48, 40));
+        revokeBtn.setForeground(Color.WHITE);
+        revokeBtn.setFont(revokeBtn.getFont().deriveFont(Font.BOLD));
+        JButton clearBtn = new JButton("Xóa trắng");
+
+        g.gridx = 0; g.gridy = 0; g.weightx = 0;
+        form.add(new JLabel("Số chứng thực (receiptId):"), g);
+        g.gridx = 1; g.weightx = 1; g.gridwidth = 2;
+        form.add(revokeReceiptField, g);
+
+        g.gridx = 0; g.gridy = 1; g.weightx = 0; g.gridwidth = 1;
+        form.add(new JLabel("Lý do thu hồi (5–500 ký tự):"), g);
+        g.gridx = 1; g.weightx = 1;
+        form.add(revokeReasonField, g);
+        g.gridx = 2; g.weightx = 0;
+        form.add(reasonCountLabel, g);
+
+        JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        btnRow.add(revokeBtn);
+        btnRow.add(clearBtn);
+        g.gridx = 1; g.gridy = 2; g.gridwidth = 2; g.weightx = 1;
+        form.add(btnRow, g);
+
+        revokeReasonField.getDocument().addDocumentListener(new DocumentListener() {
+            private void upd() { reasonCountLabel.setText(revokeReasonField.getText().trim().length() + "/500"); }
+            @Override public void insertUpdate(DocumentEvent e) { upd(); }
+            @Override public void removeUpdate(DocumentEvent e) { upd(); }
+            @Override public void changedUpdate(DocumentEvent e) { upd(); }
+        });
+        revokeBtn.addActionListener(e -> runRevoke());
+        clearBtn.addActionListener(e -> {
+            revokeReceiptField.setText("");
+            revokeReasonField.setText("");
+            revokeResultArea.setText("Nhập số chứng thực (receiptId) hoặc chọn từ tab 'Sổ đăng ký hồ sơ (AUDITOR)'.");
+        });
+
+        revokeResultArea.setEditable(false);
+        revokeResultArea.setLineWrap(true);
+        revokeResultArea.setWrapStyleWord(true);
+        revokeResultArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        revokeResultArea.setText("Nhập số chứng thực (receiptId) hoặc chọn từ tab 'Sổ đăng ký hồ sơ (AUDITOR)'.");
+        JScrollPane resultScroll = new JScrollPane(revokeResultArea);
+        resultScroll.setBorder(BorderFactory.createTitledBorder("Kết quả thu hồi"));
+
+        JPanel top = new JPanel(new BorderLayout(0, 10));
+        top.add(notice, BorderLayout.NORTH);
+        top.add(form, BorderLayout.CENTER);
+
+        panel.add(top, BorderLayout.NORTH);
+        panel.add(resultScroll, BorderLayout.CENTER);
         return panel;
     }
 
@@ -265,25 +348,37 @@ public class AuditorFrame extends JFrame {
         panel.setBorder(new EmptyBorder(10, 12, 10, 12));
 
         JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
-        top.add(new JLabel("X-Correlation-ID:"));
+        top.add(new JLabel("Mã tra cứu (Tracking Code / CID):"));
         top.add(auditCidField);
-        JButton lookupBtn = new JButton("Tra cứu Audit");
+        JButton lookupBtn = new JButton("Tra cứu Nhật ký");
         top.add(lookupBtn);
-        lookupBtn.addActionListener(e -> loadAuditTrail());
+        JLabel hint = new JLabel("(Bản nghiệp vụ tiếng Việt — GET /api/v2/audit/{cid})");
+        hint.setForeground(new Color(95, 102, 112));
+        top.add(hint);
 
-        JTable auditTable = new JTable(auditModel);
+        lookupBtn.addActionListener(e -> loadBusinessAudit());
+        auditCidField.addActionListener(e -> loadBusinessAudit());
+
+        auditTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        auditTable.getSelectionModel().addListSelectionListener(e -> {
+            if (e.getValueIsAdjusting()) return;
+            updateSelectedAuditSummary();
+        });
         JScrollPane auditScroll = new JScrollPane(auditTable);
-        auditScroll.setBorder(BorderFactory.createTitledBorder("Chuỗi Audit Events"));
+        auditScroll.setBorder(BorderFactory.createTitledBorder("Danh sách sự kiện nghiệp vụ"));
 
-        sagaTraceArea.setEditable(false);
-        sagaTraceArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
-        sagaTraceArea.setRows(9);
-        JScrollPane sagaScroll = new JScrollPane(sagaTraceArea);
-        sagaScroll.setBorder(BorderFactory.createTitledBorder("Saga Trace (nếu có)"));
+        auditSummaryArea.setEditable(false);
+        auditSummaryArea.setLineWrap(true);
+        auditSummaryArea.setWrapStyleWord(true);
+        auditSummaryArea.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
+        auditSummaryArea.setRows(6);
+        auditSummaryArea.setText("Nhập mã tra cứu (ví dụ: CID-3AA9A692) để xem lịch sử xử lý hồ sơ bằng tiếng Việt.");
+        JScrollPane summaryScroll = new JScrollPane(auditSummaryArea);
+        summaryScroll.setBorder(BorderFactory.createTitledBorder("Tóm tắt sự kiện được chọn"));
 
         panel.add(top, BorderLayout.NORTH);
         panel.add(auditScroll, BorderLayout.CENTER);
-        panel.add(sagaScroll, BorderLayout.SOUTH);
+        panel.add(summaryScroll, BorderLayout.SOUTH);
         return panel;
     }
 
@@ -292,7 +387,7 @@ public class AuditorFrame extends JFrame {
         panel.setBorder(new EmptyBorder(10, 12, 10, 12));
 
         JPanel top = new JPanel(new BorderLayout(10, 4));
-        JButton loadBtn = new JButton("Tải CRL Snapshot mới nhất");
+        JButton loadBtn = new JButton("Tải danh sách CRL mới nhất");
         loadBtn.addActionListener(e -> loadCrlSnapshot());
         top.add(crlMetaLabel, BorderLayout.CENTER);
         top.add(loadBtn, BorderLayout.EAST);
@@ -308,7 +403,7 @@ public class AuditorFrame extends JFrame {
         healthBadge.setText("...");
         new SwingWorker<SoaHttpClient.HealthInfo, Void>() {
             @Override protected SoaHttpClient.HealthInfo doInBackground() throws Exception {
-                return client.checkHealth();
+                return auditorClient.checkHealth();
             }
             @Override protected void done() {
                 try {
@@ -333,7 +428,7 @@ public class AuditorFrame extends JFrame {
 
         new SwingWorker<PageResponse<LedgerEntryDTO>, Void>() {
             @Override protected PageResponse<LedgerEntryDTO> doInBackground() throws Exception {
-                return client.queryLedger(st, owner, sha, from, to, currentPage, size);
+                return auditorClient.queryLedger(st, owner, sha, from, to, currentPage, size);
             }
             @Override protected void done() {
                 try {
@@ -360,7 +455,7 @@ public class AuditorFrame extends JFrame {
                     prevBtn.setEnabled(currentPage > 0);
                     nextBtn.setEnabled(currentPage + 1 < totalPages);
                 } catch (Exception ex) {
-                    JOptionPane.showMessageDialog(AuditorFrame.this, ex.getMessage(), "Lỗi tải Ledger", JOptionPane.ERROR_MESSAGE);
+                    JOptionPane.showMessageDialog(AuditorFrame.this, ex.getMessage(), "Lỗi tải Sổ đăng ký", JOptionPane.ERROR_MESSAGE);
                 }
             }
         }.execute();
@@ -375,10 +470,10 @@ public class AuditorFrame extends JFrame {
     }
 
     private void runRevoke() {
-        String certId = revokeCertField.getText().trim();
+        String receiptId = revokeReceiptField.getText().trim();
         String reason = revokeReasonField.getText().trim();
-        if (certId.isEmpty()) {
-            JOptionPane.showMessageDialog(this, "Vui lòng nhập hoặc chọn Certificate ID.", "Thiếu thông tin", JOptionPane.WARNING_MESSAGE);
+        if (receiptId.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Vui lòng nhập hoặc chọn số chứng thực (receiptId).", "Thiếu thông tin", JOptionPane.WARNING_MESSAGE);
             return;
         }
         if (reason.length() < 5 || reason.length() > 500) {
@@ -388,91 +483,127 @@ public class AuditorFrame extends JFrame {
 
         int confirm = JOptionPane.showConfirmDialog(
                 this,
-                "Xác nhận thu hồi chứng thư:\n  Certificate ID: " + certId + "\n  Lý do: " + reason + "\n\nThao tác này sẽ tăng phiên bản CRL và ghi log audit.",
-                "Xác nhận thu hồi",
+                "Xác nhận thu hồi hiệu lực chứng thực bằng vai trò NOTARY_OFFICER (" + notaryConfig.getClientId() + "):\n"
+                        + "  Số chứng thực (receiptId): " + receiptId + "\n"
+                        + "  Lý do: " + reason + "\n\n"
+                        + "Thao tác này sẽ tăng phiên bản CRL và ghi vào Nhật ký Kiểm toán.",
+                "Xác nhận thu hồi (NOTARY_OFFICER)",
                 JOptionPane.YES_NO_OPTION,
                 JOptionPane.WARNING_MESSAGE
         );
         if (confirm != JOptionPane.YES_OPTION) return;
 
-        revokeResultLabel.setText("Đang thu hồi " + certId + "...");
+        revokeBtn.setEnabled(false);
+        revokeResultArea.setText("Đang thực hiện thu hồi " + receiptId + " qua phiên NOTARY_OFFICER (" + notaryConfig.getClientId() + ")...");
         new SwingWorker<RevokeCertificateResponseDTO, Void>() {
             @Override protected RevokeCertificateResponseDTO doInBackground() throws Exception {
-                return client.revokeCertificate(certId, reason);
+                return notaryOfficerClient.revokeCertificate(receiptId, reason);
             }
             @Override protected void done() {
+                revokeBtn.setEnabled(true);
                 try {
                     RevokeCertificateResponseDTO resp = get();
-                    String tag = resp.isAlreadyRevoked() ? "ĐÃ THU HỒI TRƯỚC ĐÓ (idempotent)" : "THU HỒI THÀNH CÔNG";
-                    revokeResultLabel.setText(tag + " | certId=" + resp.getCertificateId()
-                            + " | crlV=" + resp.getCrlVersion()
-                            + " | revokedAt=" + resp.getRevokedAtIso()
-                            + " | by=" + resp.getRevokedBy());
+                    String tag = resp.isAlreadyRevoked()
+                            ? "ĐÃ THU HỒI TRƯỚC ĐÓ (lũy đẳng — giữ nguyên phiên bản CRL)"
+                            : "THU HỒI THÀNH CÔNG";
+                    revokeResultArea.setText(
+                            tag + "\n"
+                                    + "Số chứng thực (receiptId) : " + FormatUtils.safe(resp.getCertificateId()) + "\n"
+                                    + "Phiên bản CRL             : v" + resp.getCrlVersion() + "\n"
+                                    + "Thời điểm thu hồi         : " + FormatUtils.safe(resp.getRevokedAtIso()) + "\n"
+                                    + "Người thực hiện           : " + FormatUtils.safe(resp.getRevokedBy()) + " (NOTARY_OFFICER)\n"
+                                    + "Lý do                     : " + reason
+                    );
                     loadLedger();
                 } catch (Exception ex) {
-                    revokeResultLabel.setText("Lỗi thu hồi: " + ex.getMessage());
+                    revokeResultArea.setText("Lỗi thu hồi: " + ex.getMessage());
                     JOptionPane.showMessageDialog(AuditorFrame.this, ex.getMessage(), "Lỗi thu hồi", JOptionPane.ERROR_MESSAGE);
                 }
             }
         }.execute();
     }
 
-    private void loadAuditTrail() {
+    private void loadBusinessAudit() {
         String cid = auditCidField.getText().trim();
         if (cid.isEmpty()) {
-            JOptionPane.showMessageDialog(this, "Vui lòng nhập X-Correlation-ID.", "Thiếu CID", JOptionPane.WARNING_MESSAGE);
+            JOptionPane.showMessageDialog(this, "Vui lòng nhập mã tra cứu (CID).", "Thiếu mã tra cứu", JOptionPane.WARNING_MESSAGE);
             return;
         }
-        new SwingWorker<AuditTrailResponseDTO, Void>() {
-            @Override protected AuditTrailResponseDTO doInBackground() throws Exception {
-                return client.getAuditTrail(cid);
+        auditSummaryArea.setText("Đang tra cứu Nhật ký nghiệp vụ cho " + cid + " ...");
+        new SwingWorker<JsonObject, Void>() {
+            @Override protected JsonObject doInBackground() throws Exception {
+                return auditorClient.getBusinessAudit(cid);
             }
             @Override protected void done() {
                 try {
-                    AuditTrailResponseDTO trail = get();
+                    JsonObject obj = get();
+                    String trackingCode = jsonStr(obj, "trackingCode");
                     auditModel.setRowCount(0);
-                    if (trail.getEvents() != null) {
-                        for (AuditEventDTO ev : trail.getEvents()) {
-                            auditModel.addRow(new Object[]{
-                                    ev.getTimestampIso(),
-                                    ev.getClientId(),
-                                    ev.getRole() != null ? ev.getRole().name() : "",
-                                    ev.getMethod(),
-                                    ev.getPath(),
-                                    ev.getHttpStatus(),
-                                    ev.getAction(),
-                                    ev.getDetail()
-                            });
+                    currentAuditRows.clear();
+
+                    if (obj.has("events") && obj.get("events").isJsonArray()) {
+                        JsonArray arr = obj.getAsJsonArray("events");
+                        for (JsonElement el : arr) {
+                            if (!el.isJsonObject()) continue;
+                            JsonObject ev = el.getAsJsonObject();
+                            String[] row = new String[]{
+                                    jsonStr(ev, "time"),
+                                    jsonStr(ev, "actorName"),
+                                    jsonStr(ev, "actorRole"),
+                                    jsonStr(ev, "action"),
+                                    jsonStr(ev, "docId"),
+                                    jsonStr(ev, "receiptNo"),
+                                    jsonStr(ev, "result"),
+                                    jsonStr(ev, "reason")
+                            };
+                            currentAuditRows.add(row);
+                            auditModel.addRow(row);
                         }
                     }
-                    SagaTraceDTO st = trail.getSagaTrace();
-                    if (st != null) {
-                        StringBuilder sb = new StringBuilder();
-                        sb.append("TX ID       : ").append(FormatUtils.safe(st.getTxId())).append('\n');
-                        sb.append("Final State : ").append(FormatUtils.safe(st.getFinalState())).append('\n');
-                        if (st.getStepLogs() != null) {
-                            for (String step : st.getStepLogs()) {
-                                sb.append("  • ").append(step).append('\n');
-                            }
-                        }
-                        sagaTraceArea.setText(sb.toString());
+
+                    if (currentAuditRows.isEmpty()) {
+                        auditSummaryArea.setText("Mã tra cứu: " + trackingCode + "\nKhông có sự kiện nghiệp vụ nào gắn với mã này.");
                     } else {
-                        sagaTraceArea.setText("(Không có SagaTrace gắn với CID này.)");
+                        auditTable.setRowSelectionInterval(0, 0);
+                        updateSelectedAuditSummary(trackingCode);
                     }
                 } catch (Exception ex) {
                     auditModel.setRowCount(0);
-                    sagaTraceArea.setText("Lỗi tra cứu audit: " + ex.getMessage());
+                    currentAuditRows.clear();
+                    auditSummaryArea.setText("Lỗi tra cứu Nhật ký nghiệp vụ: " + ex.getMessage());
                 }
             }
         }.execute();
     }
 
+    private void updateSelectedAuditSummary() {
+        updateSelectedAuditSummary(auditCidField.getText().trim());
+    }
+
+    private void updateSelectedAuditSummary(String trackingCode) {
+        int row = auditTable.getSelectedRow();
+        if (row < 0 || row >= currentAuditRows.size()) return;
+        String[] r = currentAuditRows.get(row);
+        StringBuilder sb = new StringBuilder();
+        sb.append("Mã tra cứu: ").append(trackingCode)
+                .append("  |  Tổng số sự kiện: ").append(currentAuditRows.size()).append('\n');
+        sb.append("• Thời điểm: ").append(r[0]).append('\n');
+        sb.append("• Ai thực hiện: ").append(r[1]).append(" (").append(r[2]).append(")\n");
+        sb.append("• Hành động: ").append(r[3]).append("  —  Kết quả: ").append(r[6]).append('\n');
+        sb.append("• Mã hồ sơ: ").append(r[4]).append("  |  Số chứng thực: ").append(r[5]);
+        if (r[7] != null && !r[7].isBlank()) {
+            sb.append("\n• Lý do: ").append(r[7]);
+        }
+        auditSummaryArea.setText(sb.toString());
+        auditSummaryArea.setCaretPosition(0);
+    }
+
     private void loadCrlSnapshot() {
-        crlMetaLabel.setText("Đang tải CRL snapshot...");
+        crlMetaLabel.setText("Đang tải danh sách CRL...");
         new SwingWorker<Object[], Void>() {
             @Override protected Object[] doInBackground() throws Exception {
-                SignedCrlSnapshotDTO snap = client.getCrlSnapshot();
-                PublicKeyInfoDTO pub = client.getPublicKey();
+                SignedCrlSnapshotDTO snap = auditorClient.getCrlSnapshot();
+                PublicKeyInfoDTO pub = auditorClient.getPublicKey();
                 boolean sigOk = OfflineCryptoVerifier.verifyCrlSnapshot(pub, snap);
                 return new Object[]{snap, sigOk};
             }
@@ -495,14 +626,19 @@ public class AuditorFrame extends JFrame {
                         }
                     }
                     crlMetaLabel.setText("CRL v" + snap.getVersion()
-                            + " | keyId=" + FormatUtils.safe(snap.getKeyId())
-                            + " | issuedAtIso=" + FormatUtils.safe(snap.getIssuedAtIso())
-                            + " | entries=" + count
+                            + " | signerKeyId=" + FormatUtils.safe(snap.getKeyId())
+                            + " | issuedAt=" + FormatUtils.safe(snap.getIssuedAtIso())
+                            + " | số lượng=" + count
                             + " | chữ ký=" + (sigOk ? "HỢP LỆ" : "KHÔNG HỢP LỆ"));
                 } catch (Exception ex) {
                     crlMetaLabel.setText("Lỗi tải CRL: " + ex.getMessage());
                 }
             }
         }.execute();
+    }
+
+    private static String jsonStr(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return "";
+        return obj.get(key).getAsString();
     }
 }

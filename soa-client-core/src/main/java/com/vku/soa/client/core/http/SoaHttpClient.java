@@ -13,10 +13,12 @@ import com.vku.soa.contract.dto.ApiErrorDTO;
 import com.vku.soa.contract.dto.AuditTrailResponseDTO;
 import com.vku.soa.contract.dto.BatchVerifyRequestDTO;
 import com.vku.soa.contract.dto.BatchVerifyResponseDTO;
+import com.vku.soa.contract.dto.CertificateStatus;
 import com.vku.soa.contract.dto.ChaosToggleRequestDTO;
 import com.vku.soa.contract.dto.ClusterSnapshotDTO;
 import com.vku.soa.contract.dto.LedgerEntryDTO;
 import com.vku.soa.contract.dto.NotarizeResponseDTO;
+import com.vku.soa.contract.dto.NotaryReceiptDTO;
 import com.vku.soa.contract.dto.PageResponse;
 import com.vku.soa.contract.dto.PublicKeyInfoDTO;
 import com.vku.soa.contract.dto.RevokeCertificateRequestDTO;
@@ -40,6 +42,7 @@ import java.nio.file.Path;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -166,7 +169,30 @@ public class SoaHttpClient {
                 JsonElement el = JsonParser.parseString(body);
                 if (el.isJsonObject()) {
                     JsonObject obj = el.getAsJsonObject();
-                    if (obj.has("sagaTrace") || obj.has("receipt")) {
+                    if (obj.has("receiptId") && obj.has("docId")) {
+                        NotaryReceiptDTO receipt = new NotaryReceiptDTO(
+                                getStrOrNull(obj, "receiptId"),
+                                getStrOrNull(obj, "docId"),
+                                getStrOrNull(obj, "fileName"),
+                                getStrOrNull(obj, "author"),
+                                getStrOrNull(obj, "sha256"),
+                                getStrOrNull(obj, "rsaSignatureBase64"),
+                                getStrOrNull(obj, "submittedAt"),
+                                null
+                        );
+                        long sizeBytes = getLong(obj, "fileSizeBytes", 0L);
+                        notarizeResp = new NotarizeResponseDTO(
+                                getStrOrNull(obj, "summaryStatus"),
+                                null,
+                                resCid,
+                                getStrOrNull(obj, "ownerClientId"),
+                                sizeBytes,
+                                0L,
+                                receipt,
+                                new NotarizeResponseDTO.StorageSummaryDTO(null, sizeBytes),
+                                Collections.emptyList()
+                        );
+                    } else if (obj.has("sagaTrace") || obj.has("receipt")) {
                         notarizeResp = GSON.fromJson(obj, NotarizeResponseDTO.class);
                         if (txId == null && notarizeResp != null) txId = notarizeResp.getTxId();
                     } else if (obj.has("errorCode")) {
@@ -203,7 +229,7 @@ public class SoaHttpClient {
                 .GET()
                 .build();
         HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        return parseOrThrow(resp, LedgerEntryDTO.class, cid);
+        return parseLedgerEntryCompat(resp, cid);
     }
 
     public LedgerEntryDTO getReceipt(String certificateId) throws IOException, InterruptedException, ApiException {
@@ -213,7 +239,7 @@ public class SoaHttpClient {
                 .GET()
                 .build();
         HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        return parseOrThrow(resp, LedgerEntryDTO.class, cid);
+        return parseLedgerEntryCompat(resp, cid);
     }
 
     public HeadDownloadInfo headDownload(String docId) throws IOException, InterruptedException, ApiException {
@@ -339,10 +365,37 @@ public class SoaHttpClient {
         return parseTypeOrThrow(resp, LEDGER_PAGE_TYPE, cid);
     }
 
+    /** @deprecated v2.1: dung getBusinessAudit (AUDITOR) hoac getAdminTrace (ADMIN). */
+    @Deprecated
     public AuditTrailResponseDTO getAuditTrail(String targetCorrelationId)
             throws IOException, InterruptedException, ApiException {
         String cid = CorrelationIdGenerator.nextId();
         HttpRequest req = baseBuilder("/audit/" + encodePath(targetCorrelationId.trim()), cid, true, config.getTimeoutMs())
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        return parseOrThrow(resp, AuditTrailResponseDTO.class, cid);
+    }
+
+    public JsonObject getBusinessAudit(String targetCorrelationId)
+            throws IOException, InterruptedException, ApiException {
+        String cid = CorrelationIdGenerator.nextId();
+        HttpRequest req = baseBuilder("/audit/" + encodePath(targetCorrelationId.trim()), cid, true, config.getTimeoutMs())
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw toApiException(resp.statusCode(), resp.body(), headerCid(resp.headers(), cid));
+        }
+        return JsonParser.parseString(resp.body()).getAsJsonObject();
+    }
+
+    public AuditTrailResponseDTO getAdminTrace(String targetCorrelationId)
+            throws IOException, InterruptedException, ApiException {
+        String cid = CorrelationIdGenerator.nextId();
+        HttpRequest req = baseBuilder("/admin/traces/" + encodePath(targetCorrelationId.trim()), cid, true, config.getTimeoutMs())
                 .header("Accept", "application/json")
                 .GET()
                 .build();
@@ -361,7 +414,15 @@ public class SoaHttpClient {
                 .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(dto), StandardCharsets.UTF_8))
                 .build();
         HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        return parseOrThrow(resp, RevokeCertificateResponseDTO.class, cid);
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw toApiException(resp.statusCode(), resp.body(), headerCid(resp.headers(), cid));
+        }
+        JsonObject obj = JsonParser.parseString(resp.body()).getAsJsonObject();
+        RevokeCertificateResponseDTO respDto = GSON.fromJson(obj, RevokeCertificateResponseDTO.class);
+        if (respDto != null && respDto.getCertificateId() == null && obj.has("receiptId")) {
+        respDto.setCertificateId(getStrOrNull(obj, "receiptId"));
+        }
+        return respDto;
     }
 
     public ClusterSnapshotDTO getClusterSnapshot() throws IOException, InterruptedException, ApiException {
@@ -374,6 +435,8 @@ public class SoaHttpClient {
         return parseOrThrow(resp, ClusterSnapshotDTO.class, cid);
     }
 
+    /** @deprecated v2.1: mac dinh tra 404 tren gateway khi soa.chaos.enabled=false. */
+    @Deprecated
     public ChaosResponse setChaosSagaFail(String mode) throws IOException, InterruptedException, ApiException {
         String cid = CorrelationIdGenerator.nextId();
         ChaosToggleRequestDTO dto = new ChaosToggleRequestDTO(mode);
@@ -471,8 +534,46 @@ public class SoaHttpClient {
         return URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
+        private LedgerEntryDTO parseLedgerEntryCompat(HttpResponse<String> resp, String fallbackCid) throws ApiException {
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw toApiException(resp.statusCode(), resp.body(), headerCid(resp.headers(), fallbackCid));
+        }
+        JsonObject obj = JsonParser.parseString(resp.body()).getAsJsonObject();
+        if (obj.has("certificateId") || obj.has("sha256Hex")) {
+            return GSON.fromJson(obj, LedgerEntryDTO.class);
+        }
+        LedgerEntryDTO entry = new LedgerEntryDTO();
+        entry.setDocId(getStrOrNull(obj, "docId"));
+        entry.setCertificateId(getStrOrNull(obj, "receiptId"));
+        entry.setCorrelationId(getStrOrNull(obj, "trackingCode"));
+        entry.setFileName(getStrOrNull(obj, "fileName"));
+        entry.setFileSizeBytes(getLong(obj, "fileSizeBytes", 0L));
+        entry.setAuthor(getStrOrNull(obj, "author"));
+        entry.setOwnerClientId(getStrOrNull(obj, "ownerClientId"));
+        entry.setSha256Hex(getStrOrNull(obj, "sha256"));
+        entry.setRsaSignatureBase64(getStrOrNull(obj, "rsaSignatureBase64"));
+        entry.setTimestampIso(getStrOrNull(obj, "submittedAt"));
+        String summary = getStr(obj, "summaryStatus");
+        entry.setStatus("REVOKED".equalsIgnoreCase(summary) ? CertificateStatus.REVOKED : CertificateStatus.ACTIVE);
+        entry.setRevokedAtIso(getStrOrNull(obj, "revokedAtIso"));
+        entry.setRevokedBy(getStrOrNull(obj, "revokedBy"));
+        entry.setRevocationReason(getStrOrNull(obj, "revocationReason"));
+        return entry;
+    }
+
     private static String getStr(JsonObject obj, String key) {
         return (obj.has(key) && !obj.get(key).isJsonNull()) ? obj.get(key).getAsString() : "";
+    }
+
+    private static String getStrOrNull(JsonObject obj, String key) {
+        return (obj.has(key) && !obj.get(key).isJsonNull()) ? obj.get(key).getAsString() : null;
+    }
+
+    private static long getLong(JsonObject obj, String key, long def) {
+        if (obj.has(key) && !obj.get(key).isJsonNull()) {
+            try { return obj.get(key).getAsLong(); } catch (Exception ignored) {}
+        }
+        return def;
     }
 
     private static String probeContentType(Path file) {

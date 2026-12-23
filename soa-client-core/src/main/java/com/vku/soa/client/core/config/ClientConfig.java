@@ -162,6 +162,19 @@ public class ClientConfig {
         return (v == null || v.isBlank()) ? def : Boolean.parseBoolean(v.trim());
     }
 
+    public ClientConfig withIdentity(String newClientId, String newDisplayName, String newApiKey) {
+        String id = (newClientId == null || newClientId.isBlank()) ? this.clientId : newClientId.trim();
+        String name = (newDisplayName == null || newDisplayName.isBlank()) ? id : newDisplayName.trim();
+        String key = (newApiKey == null || newApiKey.isBlank()) ? this.apiKey : newApiKey.trim();
+        return new ClientConfig(
+                this.serverUrl, key, id, name,
+                this.timeoutMs, this.uploadTimeoutMs, this.sseEnabled,
+                this.ssePollIntervalMs, this.sseIdleTimeoutMs,
+                this.sseReconnectBaseMs, this.sseReconnectMaxMs,
+                this.crlCachePath, this.publicKeyCachePath, this.loadedFrom
+        );
+    }
+
     public String getServerUrl() { return serverUrl; }
     public String getApiKey() { return apiKey; }
     public String getClientId() { return clientId; }
