@@ -65,6 +65,7 @@ public class NotarySagaOrchestrator {
 
     private volatile SignedCrlSnapshotDTO cachedCrl;
     private volatile long cachedCrlAtMs = 0L;
+    private volatile String cachedSignerKeyId;
 
     public NotarySagaOrchestrator(ServiceBrokerRemote broker, GatewayMetrics metrics, AuditLogStore auditStore) {
         this.broker = broker;
@@ -159,7 +160,7 @@ public class NotarySagaOrchestrator {
                     sagaTrace
             );
             return new SagaExecutionResponse(201, body, txId, "NOTARIZE_COMMITTED",
-                    "txId=" + txId + " certId=" + entry.getCertificateId());
+                    "docId=" + docId + " certId=" + entry.getCertificateId() + " txId=" + txId);
 
         } catch (SagaStepException sse) {
             return handleFailure(sse.getHttpStatusHint(), sse.getErrorCode(), sse.getMessage(),
@@ -254,7 +255,24 @@ public class NotarySagaOrchestrator {
     }
 
     public PublicKeyInfoDTO getPublicKeyInfo() throws Exception {
-        return resolveService(NotaryRemote.SERVICE_NAME, NotaryRemote.class).getPublicKeyInfo();
+        PublicKeyInfoDTO info = resolveService(NotaryRemote.SERVICE_NAME, NotaryRemote.class).getPublicKeyInfo();
+        if (info != null && info.getKeyId() != null && !info.getKeyId().isBlank()) {
+            cachedSignerKeyId = info.getKeyId();
+        }
+        return info;
+    }
+
+    public String getSignerKeyIdSafe() {
+        String local = cachedSignerKeyId;
+        if (local != null && !local.isBlank()) return local;
+        try {
+            PublicKeyInfoDTO info = getPublicKeyInfo();
+            if (info != null && info.getKeyId() != null && !info.getKeyId().isBlank()) {
+                return info.getKeyId();
+            }
+        } catch (Exception ignored) {
+        }
+        return "rsa-notary-unknown";
     }
 
     public SignedCrlSnapshotDTO getCrlSnapshotCached() throws Exception {

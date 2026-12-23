@@ -8,10 +8,13 @@ import com.vku.soa.contract.dto.AuditEventDTO;
 import com.vku.soa.contract.dto.AuditTrailResponseDTO;
 import com.vku.soa.contract.dto.BatchVerifyRequestDTO;
 import com.vku.soa.contract.dto.BatchVerifyResponseDTO;
+import com.vku.soa.contract.dto.CertificateStatus;
 import com.vku.soa.contract.dto.ChaosToggleRequestDTO;
 import com.vku.soa.contract.dto.ClientRole;
 import com.vku.soa.contract.dto.ClusterSnapshotDTO;
 import com.vku.soa.contract.dto.LedgerEntryDTO;
+import com.vku.soa.contract.dto.NotarizeResponseDTO;
+import com.vku.soa.contract.dto.NotaryReceiptDTO;
 import com.vku.soa.contract.dto.PageResponse;
 import com.vku.soa.contract.dto.RevokeCertificateRequestDTO;
 import com.vku.soa.contract.dto.RevokeCertificateResponseDTO;
@@ -20,6 +23,7 @@ import com.vku.soa.contract.dto.VerifyResultDTO;
 import com.vku.soa.contract.exception.SagaStepException;
 import com.vku.soa.contract.rmi.ServiceBrokerRemote;
 import com.vku.soa.contract.rmi.StorageRemote;
+import com.vku.soa.gateway.audit.AuditBusinessFormatter;
 import com.vku.soa.gateway.audit.AuditLogStore;
 import com.vku.soa.gateway.config.GatewayConfig;
 import com.vku.soa.gateway.metrics.GatewayMetrics;
@@ -43,7 +47,6 @@ import java.rmi.registry.Registry;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -77,7 +80,7 @@ public class GatewayApplication {
             ServiceBrokerRemote broker = (ServiceBrokerRemote) registry.lookup("ServiceBroker");
 
             GatewayMetrics metrics = new GatewayMetrics();
-            AuditLogStore auditStore = new AuditLogStore(cfg.getAuditLogPath());
+            AuditLogStore auditStore = new AuditLogStore(cfg.getAuditLogPath(), cfg.getSagaTraceLogPath());
             SseBroadcaster sse = new SseBroadcaster();
             TopologyManager topology = new TopologyManager(gatewayId, broker, evt -> sse.broadcast("topology", evt));
             NotarySagaOrchestrator orchestrator = new NotarySagaOrchestrator(broker, metrics, auditStore);
@@ -124,7 +127,7 @@ public class GatewayApplication {
                 ctx.header("X-Server-API-Version", GatewayConfig.SERVER_API_VERSION);
             });
 
-            // --- Public routes (never return 401 on invalid key) ---
+            // --- Public routes ---
             app.get("/api/v2/health", ctx -> {
                 GatewayConfig.ApiClient client = cfg.authenticate(ctx.header("X-Api-Key"));
                 Map<String, Object> health = new LinkedHashMap<>();
@@ -147,14 +150,15 @@ public class GatewayApplication {
 
             // --- CRL Snapshot (all authenticated roles) ---
             app.get("/api/v2/revocations/snapshot", ctx -> {
-                if (requireRole(ctx, cfg, metrics, EnumSet.allOf(ClientRole.class)) == null) return;
+                if (requireRole(ctx, cfg, metrics, auditStore, sse, EnumSet.allOf(ClientRole.class)) == null) return;
                 ctx.contentType("application/json; charset=utf-8")
                         .result(GSON.toJson(orchestrator.getCrlSnapshotCached()));
             });
 
-            // --- Requester: Notarize (streaming multipart 50 MiB) ---
+            // --- Requester: Nộp hồ sơ & Cấp chứng thực (streaming multipart 50 MiB) ---
             app.post("/api/v2/documents/notarize", ctx -> {
-                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.REQUESTER));
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, auditStore, sse,
+                        EnumSet.of(ClientRole.REQUESTER));
                 if (client == null) return;
                 String cid = ctx.attribute("correlationId");
 
@@ -193,17 +197,18 @@ public class GatewayApplication {
                             cid, ctx.path(), uploaded.filename(), author, client.clientId(),
                             streamed.tempPath(), streamed.sizeBytes(), streamed.sha256Hex()
                     );
-                    if (resp.txId != null) {
-                        ctx.header("X-Transaction-ID", resp.txId);
-                    }
                     AuditEventDTO evt = auditStore.record(cid, client.clientId(), client.role(),
                             ctx.method().name(), ctx.path(), resp.httpStatus, resp.outcome, resp.detail);
                     sse.broadcast("audit", evt);
                     sse.broadcast("metrics", metrics.snapshot());
 
+                    Object responseBody = (resp.httpStatus == 201 && resp.body instanceof NotarizeResponseDTO nr)
+                            ? buildCleanNotarizeResponse(nr, orchestrator.getSignerKeyIdSafe())
+                            : resp.body;
+
                     ctx.status(resp.httpStatus)
                             .contentType("application/json; charset=utf-8")
-                            .result(GSON.toJson(resp.body));
+                            .result(GSON.toJson(responseBody));
                 } catch (SagaStepException sseEx) {
                     if (sseEx.getHttpStatusHint() == 413) {
                         metrics.recordPayload413();
@@ -218,7 +223,8 @@ public class GatewayApplication {
 
             // --- Requester: list own documents ---
             app.get("/api/v2/documents", ctx -> {
-                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.REQUESTER));
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, auditStore, sse,
+                        EnumSet.of(ClientRole.REQUESTER));
                 if (client == null) return;
                 String status = ctx.queryParam("status");
                 int page = parseIntParam(ctx.queryParam("page"), 0);
@@ -228,10 +234,10 @@ public class GatewayApplication {
                 ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(result));
             });
 
-            // --- Get document detail ---
+            // --- Document detail (no ADMIN access to confidential records) ---
             app.get("/api/v2/documents/{docId}", ctx -> {
-                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics,
-                        EnumSet.of(ClientRole.REQUESTER, ClientRole.AUDITOR, ClientRole.ADMIN));
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, auditStore, sse,
+                        EnumSet.of(ClientRole.REQUESTER, ClientRole.NOTARY_OFFICER, ClientRole.AUDITOR));
                 if (client == null) return;
                 String docId = ctx.pathParam("docId");
                 if (!SAFE_ID_PATTERN.matcher(docId).matches()) {
@@ -245,37 +251,57 @@ public class GatewayApplication {
                 }
                 if (client.role() == ClientRole.REQUESTER && !client.clientId().equals(entry.getOwnerClientId())) {
                     metrics.recordAuth403();
+                    AuditEventDTO denied = auditStore.record(
+                            ctx.attribute("correlationId"), client.clientId(), client.role(),
+                            ctx.method().name(), ctx.path(), 403,
+                            "AUTH_DENIED_403", "errorCode=FORBIDDEN_OWNER docId=" + docId);
+                    sse.broadcast("audit", denied);
                     writeError(ctx, 403, "FORBIDDEN_OWNER", "Ban khong co quyen truy cap tai lieu nay");
                     return;
                 }
-                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(entry));
+                boolean includeTracking = client.role() == ClientRole.NOTARY_OFFICER
+                        || client.role() == ClientRole.AUDITOR;
+                ctx.contentType("application/json; charset=utf-8")
+                        .result(GSON.toJson(buildBusinessDocumentView(entry, orchestrator.getSignerKeyIdSafe(), includeTracking)));
             });
 
-            // --- HEAD / GET download (chunked 512 KiB from exact storageNodeId) ---
-            app.head("/api/v2/documents/{docId}/download", ctx -> handleDownload(ctx, cfg, metrics, orchestrator, true));
-            app.get("/api/v2/documents/{docId}/download", ctx -> handleDownload(ctx, cfg, metrics, orchestrator, false));
+            // --- HEAD / GET download (ADMIN excluded) ---
+            app.head("/api/v2/documents/{docId}/download", ctx ->
+                    handleDownload(ctx, cfg, metrics, auditStore, sse, orchestrator, true));
+            app.get("/api/v2/documents/{docId}/download", ctx ->
+                    handleDownload(ctx, cfg, metrics, auditStore, sse, orchestrator, false));
 
-            // --- Receipt detail ---
+            // --- Receipt detail (no ADMIN access) ---
             app.get("/api/v2/receipts/{certificateId}", ctx -> {
-                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.allOf(ClientRole.class));
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, auditStore, sse,
+                        EnumSet.of(ClientRole.REQUESTER, ClientRole.VERIFIER, ClientRole.NOTARY_OFFICER, ClientRole.AUDITOR));
                 if (client == null) return;
                 String certId = ctx.pathParam("certificateId");
                 LedgerEntryDTO entry = orchestrator.findByCertificateId(certId);
                 if (entry == null) {
-                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay chung thu: " + certId);
+                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay chung thuc: " + certId);
                     return;
                 }
                 if (client.role() == ClientRole.REQUESTER && !client.clientId().equals(entry.getOwnerClientId())) {
                     metrics.recordAuth403();
+                    AuditEventDTO denied = auditStore.record(
+                            ctx.attribute("correlationId"), client.clientId(), client.role(),
+                            ctx.method().name(), ctx.path(), 403,
+                            "AUTH_DENIED_403", "errorCode=FORBIDDEN_OWNER certId=" + certId);
+                    sse.broadcast("audit", denied);
                     writeError(ctx, 403, "FORBIDDEN_OWNER", "Ban khong co quyen truy cap bien lai nay");
                     return;
                 }
-                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(entry));
+                boolean includeTracking = client.role() == ClientRole.NOTARY_OFFICER
+                        || client.role() == ClientRole.AUDITOR;
+                ctx.contentType("application/json; charset=utf-8")
+                        .result(GSON.toJson(buildBusinessDocumentView(entry, orchestrator.getSignerKeyIdSafe(), includeTracking)));
             });
 
             // --- Verifier: single & batch ---
             app.post("/api/v2/verify", ctx -> {
-                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.VERIFIER));
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, auditStore, sse,
+                        EnumSet.of(ClientRole.VERIFIER));
                 if (client == null) return;
                 String cid = ctx.attribute("correlationId");
                 String sha256Hex;
@@ -310,14 +336,16 @@ public class GatewayApplication {
                 }
 
                 VerifyResultDTO vr = orchestrator.verifyByHash(cid, sha256Hex);
-                auditStore.record(cid, client.clientId(), client.role(), ctx.method().name(), ctx.path(),
+                AuditEventDTO evt = auditStore.record(cid, client.clientId(), client.role(), ctx.method().name(), ctx.path(),
                         200, "VERIFY_" + vr.getVerificationStatus(), "sha256=" + sha256Hex.substring(0, 12));
+                sse.broadcast("audit", evt);
                 sse.broadcast("metrics", metrics.snapshot());
                 ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(vr));
             });
 
             app.post("/api/v2/verify/batch", ctx -> {
-                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.VERIFIER));
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, auditStore, sse,
+                        EnumSet.of(ClientRole.VERIFIER));
                 if (client == null) return;
                 String cid = ctx.attribute("correlationId");
                 BatchVerifyRequestDTO req;
@@ -343,12 +371,17 @@ public class GatewayApplication {
                 }
 
                 BatchVerifyResponseDTO resp = orchestrator.verifyBatch(cid, req.getItems());
+                AuditEventDTO evt = auditStore.record(cid, client.clientId(), client.role(),
+                        ctx.method().name(), ctx.path(), 200, "BATCH_VERIFY", "count=" + req.getItems().size());
+                sse.broadcast("audit", evt);
+                sse.broadcast("metrics", metrics.snapshot());
                 ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(resp));
             });
 
-            // --- Auditor & Admin: Ledger / Audit ---
+            // --- Notary Officer & Auditor: Ledger (read-only) ---
             app.get("/api/v2/ledger", ctx -> {
-                if (requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.AUDITOR, ClientRole.ADMIN)) == null) return;
+                if (requireRole(ctx, cfg, metrics, auditStore, sse,
+                        EnumSet.of(ClientRole.NOTARY_OFFICER, ClientRole.AUDITOR)) == null) return;
                 String sha = ctx.queryParam("sha256");
                 if (sha != null && !sha.isBlank()) {
                     if (!SHA256_PATTERN.matcher(sha.trim()).matches()) {
@@ -369,20 +402,28 @@ public class GatewayApplication {
                 ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(page));
             });
 
+            // --- Auditor only: Business-readable Audit Trail in Vietnamese ---
             app.get("/api/v2/audit/{correlationId}", ctx -> {
-                if (requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.AUDITOR, ClientRole.ADMIN)) == null) return;
+                if (requireRole(ctx, cfg, metrics, auditStore, sse,
+                        EnumSet.of(ClientRole.AUDITOR)) == null) return;
                 String targetCid = ctx.pathParam("correlationId");
-                AuditTrailResponseDTO trail = auditStore.findByCorrelationId(targetCid);
-                if (trail == null) {
-                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay audit cho correlationId: " + targetCid);
+                if (!SAFE_ID_PATTERN.matcher(targetCid).matches()) {
+                    writeError(ctx, 400, "INVALID_CORRELATION_ID", "Ma tra cuu khong hop le");
                     return;
                 }
-                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(trail));
+                AuditTrailResponseDTO trail = auditStore.findByCorrelationId(targetCid);
+                if (trail == null) {
+                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay nhat ky nghiep vu cho ma: " + targetCid);
+                    return;
+                }
+                Map<String, Object> businessView = AuditBusinessFormatter.toBusinessView(trail, cfg);
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(businessView));
             });
 
-            // --- Auditor: Revoke Certificate (idempotent + CRL update + SSE) ---
+            // --- Notary Officer only: Revoke Certificate (SoD separates from Auditor) ---
             app.post("/api/v2/certificates/{certificateId}/revoke", ctx -> {
-                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.AUDITOR));
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, auditStore, sse,
+                        EnumSet.of(ClientRole.NOTARY_OFFICER));
                 if (client == null) return;
                 String cid = ctx.attribute("correlationId");
                 String certId = ctx.pathParam("certificateId");
@@ -403,25 +444,27 @@ public class GatewayApplication {
                 RevokeCertificateResponseDTO resp =
                         orchestrator.revokeCertificate(certId, client.clientId(), reason, cid);
                 if (resp == null) {
-                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay chung thu: " + certId);
+                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay chung thuc: " + certId);
                     return;
                 }
 
                 AuditEventDTO evt = auditStore.record(cid, client.clientId(), client.role(),
                         ctx.method().name(), ctx.path(), 200,
                         resp.isAlreadyRevoked() ? "REVOKE_IDEMPOTENT" : "CERT_REVOKED",
-                        "certId=" + certId + " crlV=" + resp.getCrlVersion());
+                        "docId=" + resp.getDocId() + " certId=" + certId
+                                + " crlV=" + resp.getCrlVersion() + " reason=" + reason);
                 sse.broadcast("audit", evt);
                 if (!resp.isAlreadyRevoked()) {
                     sse.broadcast("revocation", resp);
                     sse.broadcast("metrics", metrics.snapshot());
                 }
-                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(resp));
+                ctx.contentType("application/json; charset=utf-8")
+                        .result(GSON.toJson(buildCleanRevokeResponse(resp, orchestrator.getSignerKeyIdSafe())));
             });
 
-            // --- Admin: Cluster snapshot, SSE events, Chaos hook ---
+            // --- Admin: Cluster snapshot, SSE events, raw technical trace ---
             app.get("/api/v2/admin/cluster", ctx -> {
-                if (requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.ADMIN)) == null) return;
+                if (requireRole(ctx, cfg, metrics, auditStore, sse, EnumSet.of(ClientRole.ADMIN)) == null) return;
                 ClusterSnapshotDTO snapshot = new ClusterSnapshotDTO(
                         gatewayId,
                         topology.getNodesSnapshot(),
@@ -434,62 +477,76 @@ public class GatewayApplication {
                 ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(snapshot));
             });
 
+            app.get("/api/v2/admin/traces/{cid}", ctx -> {
+                if (requireRole(ctx, cfg, metrics, auditStore, sse, EnumSet.of(ClientRole.ADMIN)) == null) return;
+                String targetCid = ctx.pathParam("cid");
+                if (!SAFE_ID_PATTERN.matcher(targetCid).matches()) {
+                    writeError(ctx, 400, "INVALID_CORRELATION_ID", "Ma truy vet khong hop le");
+                    return;
+                }
+                AuditTrailResponseDTO trail = auditStore.findByCorrelationId(targetCid);
+                if (trail == null) {
+                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay truy vet ky thuat cho: " + targetCid);
+                    return;
+                }
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(trail));
+            });
+
             app.before("/api/v2/admin/events", ctx -> {
-                if (requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.ADMIN)) == null) {
-                ctx.skipRemainingHandlers();
+                if (requireRole(ctx, cfg, metrics, auditStore, sse, EnumSet.of(ClientRole.ADMIN)) == null) {
+                    ctx.skipRemainingHandlers();
                 }
             });
 
             app.sse("/api/v2/admin/events", sseClient -> {
                 ClusterSnapshotDTO snapshot = new ClusterSnapshotDTO(
-                gatewayId,
-                topology.getNodesSnapshot(),
-                topology.getRecentEvents(),
-                metrics.snapshot(),
-                orchestrator.getCrlVersionSafe(),
-                cfg.isChaosEnabled(),
-                orchestrator.isChaosSagaFailArmed()
+                        gatewayId,
+                        topology.getNodesSnapshot(),
+                        topology.getRecentEvents(),
+                        metrics.snapshot(),
+                        orchestrator.getCrlVersionSafe(),
+                        cfg.isChaosEnabled(),
+                        orchestrator.isChaosSagaFailArmed()
                 );
                 sse.register(sseClient, snapshot);
-        });
-
-            app.post("/api/v2/admin/chaos/saga-fail", ctx -> {
-                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.ADMIN));
-                if (client == null) return;
-                if (!cfg.isChaosEnabled()) {
-                    metrics.recordAuth403();
-                    writeError(ctx, 403, "CHAOS_DISABLED", "Chaos hook dang bi khoa (soa.chaos.enabled=false)");
-                    return;
-                }
-                ChaosToggleRequestDTO req;
-                try {
-                    req = GSON.fromJson(ctx.body(), ChaosToggleRequestDTO.class);
-                } catch (JsonSyntaxException e) {
-                    writeError(ctx, 400, "INVALID_JSON", "JSON khong hop le");
-                    return;
-                }
-                String mode = req == null || req.getMode() == null ? "OFF" : req.getMode().trim().toUpperCase(Locale.ROOT);
-                if (!"ONCE".equals(mode) && !"OFF".equals(mode)) {
-                    writeError(ctx, 400, "INVALID_MODE", "mode chi chap nhan ONCE hoac OFF");
-                    return;
-                }
-                orchestrator.setChaosSagaFailMode(mode);
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("chaosEnabled", true);
-                out.put("chaosSagaFailArmed", orchestrator.isChaosSagaFailArmed());
-                out.put("mode", mode);
-                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(out));
             });
+
+            // Dev-only fault injection route: NOT registered when soa.chaos.enabled=false (returns 404)
+            if (cfg.isChaosEnabled()) {
+                app.post("/api/v2/admin/chaos/saga-fail", ctx -> {
+                    GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, auditStore, sse,
+                            EnumSet.of(ClientRole.ADMIN));
+                    if (client == null) return;
+                    ChaosToggleRequestDTO req;
+                    try {
+                        req = GSON.fromJson(ctx.body(), ChaosToggleRequestDTO.class);
+                    } catch (JsonSyntaxException e) {
+                        writeError(ctx, 400, "INVALID_JSON", "JSON khong hop le");
+                        return;
+                    }
+                    String mode = req == null || req.getMode() == null ? "OFF" : req.getMode().trim().toUpperCase(Locale.ROOT);
+                    if (!"ONCE".equals(mode) && !"OFF".equals(mode)) {
+                        writeError(ctx, 400, "INVALID_MODE", "mode chi chap nhan ONCE hoac OFF");
+                        return;
+                    }
+                    orchestrator.setChaosSagaFailMode(mode);
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("chaosEnabled", true);
+                    out.put("chaosSagaFailArmed", orchestrator.isChaosSagaFailArmed());
+                    out.put("mode", mode);
+                    ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(out));
+                });
+            }
 
             app.start(httpPort);
 
             System.out.println("==========================================================");
-            System.out.println("  SOA API GATEWAY v2.0 ONLINE");
+            System.out.println("  SOA API GATEWAY v" + GatewayConfig.SERVER_API_VERSION + " ONLINE");
             System.out.println("  HTTP/1.1 : http://localhost:" + httpPort + "/api/v2");
             System.out.println("  RMI Host : " + gatewayHost + " (Callback Enabled)");
             System.out.println("  Broker   : " + brokerHost + ":" + brokerPort);
             System.out.println("  Max File : " + cfg.getMaxFileBytes() + " bytes");
-            System.out.println("  Chaos    : " + cfg.isChaosEnabled());
+            System.out.println("  DevChaos : " + (cfg.isChaosEnabled() ? "ENABLED (DEV ONLY)" : "DISABLED (route 404)"));
             System.out.println("==========================================================");
 
         } catch (Exception e) {
@@ -499,9 +556,73 @@ public class GatewayApplication {
         }
     }
 
+    private static Map<String, Object> buildCleanNotarizeResponse(NotarizeResponseDTO raw, String signerKeyId) {
+        NotaryReceiptDTO r = raw.getReceipt();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("docId", r != null ? r.getDocId() : null);
+        out.put("receiptId", r != null ? r.getCertificateId() : null);
+        out.put("notarialNo", r != null ? r.getCertificateId() : null);
+        out.put("signerKeyId", signerKeyId);
+        out.put("fileName", r != null ? r.getFileName() : null);
+        out.put("author", r != null ? r.getAuthor() : null);
+        out.put("ownerClientId", raw.getOwnerClientId());
+        out.put("fileSizeBytes", raw.getFileSizeBytes());
+        out.put("sha256", r != null ? r.getSha256Hex() : null);
+        out.put("rsaSignatureBase64", r != null ? r.getRsaSignatureBase64() : null);
+        out.put("summaryStatus", "ISSUED");
+        out.put("statusLabel", "Đã tiếp nhận và cấp chứng thực");
+        out.put("submittedAt", r != null ? r.getTimestampIso() : Instant.now().toString());
+        return out;
+    }
+
+    private static Map<String, Object> buildBusinessDocumentView(LedgerEntryDTO entry,
+                                                                 String signerKeyId,
+                                                                 boolean includeTrackingCode) {
+        boolean revoked = entry.getStatus() == CertificateStatus.REVOKED;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("docId", entry.getDocId());
+        out.put("receiptId", entry.getCertificateId());
+        out.put("notarialNo", entry.getCertificateId());
+        out.put("signerKeyId", signerKeyId);
+        out.put("fileName", entry.getFileName());
+        out.put("fileSizeBytes", entry.getFileSizeBytes());
+        out.put("author", entry.getAuthor());
+        out.put("ownerClientId", entry.getOwnerClientId());
+        out.put("sha256", entry.getSha256Hex());
+        out.put("rsaSignatureBase64", entry.getRsaSignatureBase64());
+        out.put("summaryStatus", revoked ? "REVOKED" : "ISSUED");
+        out.put("statusLabel", revoked ? "Đã thu hồi hiệu lực" : "Đã tiếp nhận và cấp chứng thực");
+        out.put("submittedAt", entry.getTimestampIso());
+        out.put("revokedAtIso", entry.getRevokedAtIso());
+        out.put("revokedBy", entry.getRevokedBy());
+        out.put("revocationReason", entry.getRevocationReason());
+        if (includeTrackingCode) {
+            out.put("trackingCode", entry.getCorrelationId());
+        }
+        return out;
+    }
+
+    private static Map<String, Object> buildCleanRevokeResponse(RevokeCertificateResponseDTO raw, String signerKeyId) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("docId", raw.getDocId());
+        out.put("receiptId", raw.getCertificateId());
+        out.put("notarialNo", raw.getCertificateId());
+        out.put("signerKeyId", signerKeyId);
+        out.put("status", raw.getStatus() != null ? raw.getStatus().name() : "REVOKED");
+        out.put("statusLabel", "Đã thu hồi hiệu lực");
+        out.put("revokedAtIso", raw.getRevokedAtIso());
+        out.put("revokedBy", raw.getRevokedBy());
+        out.put("revocationReason", raw.getRevocationReason());
+        out.put("crlVersion", raw.getCrlVersion());
+        out.put("alreadyRevoked", raw.isAlreadyRevoked());
+        return out;
+    }
+
     private static void handleDownload(Context ctx, GatewayConfig cfg, GatewayMetrics metrics,
+                                       AuditLogStore auditStore, SseBroadcaster sse,
                                        NotarySagaOrchestrator orchestrator, boolean headOnly) throws Exception {
-        GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.allOf(ClientRole.class));
+        GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, auditStore, sse,
+                EnumSet.of(ClientRole.REQUESTER, ClientRole.VERIFIER, ClientRole.NOTARY_OFFICER, ClientRole.AUDITOR));
         if (client == null) return;
         String docId = ctx.pathParam("docId");
         if (!SAFE_ID_PATTERN.matcher(docId).matches()) {
@@ -515,6 +636,11 @@ public class GatewayApplication {
         }
         if (client.role() == ClientRole.REQUESTER && !client.clientId().equals(entry.getOwnerClientId())) {
             metrics.recordAuth403();
+            AuditEventDTO denied = auditStore.record(
+                    ctx.attribute("correlationId"), client.clientId(), client.role(),
+                    ctx.method().name(), ctx.path(), 403,
+                    "AUTH_DENIED_403", "errorCode=FORBIDDEN_OWNER docId=" + docId);
+            sse.broadcast("audit", denied);
             writeError(ctx, 403, "FORBIDDEN_OWNER", "Ban khong co quyen tai tai lieu nay");
             return;
         }
@@ -560,10 +686,17 @@ public class GatewayApplication {
             offset += chunk.length;
         }
         out.flush();
+
+        AuditEventDTO dlEvt = auditStore.record(
+                ctx.attribute("correlationId"), client.clientId(), client.role(),
+                ctx.method().name(), ctx.path(), 200,
+                "DOCUMENT_DOWNLOADED", "docId=" + entry.getDocId() + " certId=" + entry.getCertificateId());
+        sse.broadcast("audit", dlEvt);
     }
 
     private static GatewayConfig.ApiClient requireRole(Context ctx, GatewayConfig cfg,
-                                                       GatewayMetrics metrics, Set<ClientRole> allowed) {
+                                                       GatewayMetrics metrics, AuditLogStore auditStore,
+                                                       SseBroadcaster sse, Set<ClientRole> allowed) {
         String apiKey = ctx.header("X-Api-Key");
         GatewayConfig.ApiClient client = cfg.authenticate(apiKey);
         if (client == null) {
@@ -575,12 +708,22 @@ public class GatewayApplication {
         if (clientIdHeader != null && !clientIdHeader.isBlank()
                 && !client.clientId().equals(clientIdHeader.trim())) {
             metrics.recordAuth403();
+            AuditEventDTO denied = auditStore.record(
+                    ctx.attribute("correlationId"), client.clientId(), client.role(),
+                    ctx.method().name(), ctx.path(), 403,
+                    "AUTH_DENIED_403", "errorCode=CLIENT_ID_MISMATCH");
+            sse.broadcast("audit", denied);
             writeError(ctx, 403, "CLIENT_ID_MISMATCH",
                     "Header X-Client-ID khong khop voi X-Api-Key");
             return null;
         }
         if (!allowed.contains(client.role())) {
             metrics.recordAuth403();
+            AuditEventDTO denied = auditStore.record(
+                    ctx.attribute("correlationId"), client.clientId(), client.role(),
+                    ctx.method().name(), ctx.path(), 403,
+                    "AUTH_DENIED_403", "errorCode=FORBIDDEN_ROLE");
+            sse.broadcast("audit", denied);
             writeError(ctx, 403, "FORBIDDEN_ROLE",
                     "Vai tro " + client.role() + " khong duoc phep goi endpoint nay");
             return null;
