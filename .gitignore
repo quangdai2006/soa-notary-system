@@ -13,3 +13,4 @@ soa-notary-logs/
 *.iml
 .DS_Store
 Thumbs.db
+logs/

@@ -1,7 +1,7 @@
 package com.vku.soa.gateway.metrics;
 
-import java.util.LinkedHashMap;
-import java.util.Map;
+import com.vku.soa.contract.dto.ClusterMetricsDTO;
+
 import java.util.concurrent.atomic.AtomicLong;
 
 public class GatewayMetrics {
@@ -10,6 +10,10 @@ public class GatewayMetrics {
     private final AtomicLong compensatedCount = new AtomicLong(0);
     private final AtomicLong conflictCount = new AtomicLong(0);
     private final AtomicLong verifyRequests = new AtomicLong(0);
+    private final AtomicLong revokedCount = new AtomicLong(0);
+    private final AtomicLong auth401Count = new AtomicLong(0);
+    private final AtomicLong auth403Count = new AtomicLong(0);
+    private final AtomicLong payload413Count = new AtomicLong(0);
     private final AtomicLong totalLatencyMs = new AtomicLong(0);
 
     public void recordNotarize(String outcome, long durationMs) {
@@ -22,20 +26,31 @@ public class GatewayMetrics {
         }
     }
 
-    public void recordVerify() {
-        verifyRequests.incrementAndGet();
-    }
+    public void recordVerify() { verifyRequests.incrementAndGet(); }
+    public void recordRevoked() { revokedCount.incrementAndGet(); }
+    public void recordAuth401() { auth401Count.incrementAndGet(); }
+    public void recordAuth403() { auth403Count.incrementAndGet(); }
+    public void recordPayload413() { payload413Count.incrementAndGet(); }
 
-    public Map<String, Object> snapshot() {
+    public ClusterMetricsDTO snapshot() {
         long total = totalNotarizeRequests.get();
-        double avgMs = total == 0 ? 0.0 : (double) totalLatencyMs.get() / total;
-        Map<String, Object> map = new LinkedHashMap<>();
-        map.put("totalNotarizeRequests", total);
-        map.put("committedCount", committedCount.get());
-        map.put("compensatedCount", compensatedCount.get());
-        map.put("conflictCount", conflictCount.get());
-        map.put("verifyRequests", verifyRequests.get());
-        map.put("avgLatencyMs", Math.round(avgMs * 100.0) / 100.0);
-        return map;
+        double avgMs = total == 0 ? 0.0 : Math.round(((double) totalLatencyMs.get() / total) * 100.0) / 100.0;
+        Runtime rt = Runtime.getRuntime();
+        long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+        long maxMb = rt.maxMemory() / (1024 * 1024);
+        return new ClusterMetricsDTO(
+                total,
+                committedCount.get(),
+                compensatedCount.get(),
+                conflictCount.get(),
+                verifyRequests.get(),
+                revokedCount.get(),
+                auth401Count.get(),
+                auth403Count.get(),
+                payload413Count.get(),
+                avgMs,
+                usedMb,
+                maxMb
+        );
     }
 }

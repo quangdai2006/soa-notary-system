@@ -1,6 +1,7 @@
 package com.vku.soa.gateway.rmi;
 
 import com.vku.soa.contract.dto.ServiceNodeInfo;
+import com.vku.soa.contract.dto.TopologyEventDTO;
 import com.vku.soa.contract.rmi.ServiceBrokerRemote;
 import com.vku.soa.contract.rmi.TopologyCallbackRemote;
 
@@ -14,27 +15,22 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.function.Consumer;
 
 public class TopologyManager extends UnicastRemoteObject implements TopologyCallbackRemote {
     private static final long serialVersionUID = 1L;
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
 
-    public static class TopologyEvent {
-        public String timestamp;
-        public String eventType;
-        public String serviceName;
-        public String nodeId;
-        public String endpoint;
-        public String status;
-    }
-
     private final ServiceBrokerRemote broker;
+    private final Consumer<TopologyEventDTO> onEvent;
     private final Map<String, ServiceNodeInfo> nodeCache = new ConcurrentHashMap<>();
-    private final ConcurrentLinkedDeque<TopologyEvent> eventHistory = new ConcurrentLinkedDeque<>();
+    private final ConcurrentLinkedDeque<TopologyEventDTO> eventHistory = new ConcurrentLinkedDeque<>();
 
-    public TopologyManager(String gatewayId, ServiceBrokerRemote broker) throws RemoteException {
+    public TopologyManager(String gatewayId, ServiceBrokerRemote broker, Consumer<TopologyEventDTO> onEvent)
+            throws RemoteException {
         super(0);
         this.broker = broker;
+        this.onEvent = onEvent;
         syncFromBroker();
         broker.registerTopologyCallback(gatewayId, this);
     }
@@ -55,17 +51,20 @@ public class TopologyManager extends UnicastRemoteObject implements TopologyCall
     public void onTopologyChanged(ServiceNodeInfo nodeInfo, String eventType) throws RemoteException {
         nodeCache.put(nodeInfo.getNodeId(), nodeInfo);
 
-        TopologyEvent evt = new TopologyEvent();
-        evt.timestamp = Instant.now().toString();
-        evt.eventType = eventType;
-        evt.serviceName = nodeInfo.getServiceName();
-        evt.nodeId = nodeInfo.getNodeId();
-        evt.endpoint = nodeInfo.getHost() + ":" + nodeInfo.getPort();
-        evt.status = nodeInfo.getStatus();
-
+        TopologyEventDTO evt = new TopologyEventDTO(
+                Instant.now().toString(),
+                eventType,
+                nodeInfo.getServiceName(),
+                nodeInfo.getNodeId(),
+                nodeInfo.getHost() + ":" + nodeInfo.getPort(),
+                nodeInfo.getStatus()
+        );
         eventHistory.addFirst(evt);
         while (eventHistory.size() > 50) {
             eventHistory.removeLast();
+        }
+        if (onEvent != null) {
+            onEvent.accept(evt);
         }
 
         System.out.printf("[%s][RMI-CALLBACK] %s -> %s (%s @ %s:%d)%n",
@@ -78,7 +77,7 @@ public class TopologyManager extends UnicastRemoteObject implements TopologyCall
         return new ArrayList<>(nodeCache.values());
     }
 
-    public List<TopologyEvent> getRecentEvents() {
+    public List<TopologyEventDTO> getRecentEvents() {
         return new ArrayList<>(eventHistory);
     }
 }

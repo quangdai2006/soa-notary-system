@@ -17,17 +17,21 @@
         <module>service-notary</module>
         <module>soa-gateway</module>
         <module>soa-client</module>
+        <module>soa-client-core</module>
+        <module>client-requester</module>
+        <module>client-verifier</module>
+        <module>client-auditor</module>
+        <module>client-server-console</module>
     </modules>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <maven.compiler.source>17</maven.compiler.source>
-        <maven.compiler.target>17</maven.compiler.target>
+        <maven.compiler.release>17</maven.compiler.release>
         <javalin.version>6.3.0</javalin.version>
         <gson.version>2.11.0</gson.version>
         <sqlite.version>3.46.1.0</sqlite.version>
         <hikari.version>5.1.0</hikari.version>
-        <flatlaf.version>3.5.1</flatlaf.version>
+        <flatlaf.version>3.5.4</flatlaf.version>
         <slf4j.version>2.0.16</slf4j.version>
     </properties>
 
@@ -36,6 +40,11 @@
             <dependency>
                 <groupId>com.vku.soa</groupId>
                 <artifactId>soa-contract</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.vku.soa</groupId>
+                <artifactId>soa-client-core</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -62,6 +71,11 @@
                 <groupId>com.formdev</groupId>
                 <artifactId>flatlaf</artifactId>
                 <version>${flatlaf.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.slf4j</groupId>
+                <artifactId>slf4j-api</artifactId>
+                <version>${slf4j.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.slf4j</groupId>

@@ -2,25 +2,63 @@ package com.vku.soa.gateway;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import com.google.gson.JsonObject;
+import com.google.gson.JsonSyntaxException;
+import com.vku.soa.contract.dto.ApiErrorDTO;
+import com.vku.soa.contract.dto.AuditEventDTO;
+import com.vku.soa.contract.dto.AuditTrailResponseDTO;
+import com.vku.soa.contract.dto.BatchVerifyRequestDTO;
+import com.vku.soa.contract.dto.BatchVerifyResponseDTO;
+import com.vku.soa.contract.dto.ChaosToggleRequestDTO;
+import com.vku.soa.contract.dto.ClientRole;
+import com.vku.soa.contract.dto.ClusterSnapshotDTO;
+import com.vku.soa.contract.dto.LedgerEntryDTO;
+import com.vku.soa.contract.dto.PageResponse;
+import com.vku.soa.contract.dto.RevokeCertificateRequestDTO;
+import com.vku.soa.contract.dto.RevokeCertificateResponseDTO;
+import com.vku.soa.contract.dto.StorageFileMetaDTO;
+import com.vku.soa.contract.dto.VerifyResultDTO;
+import com.vku.soa.contract.exception.SagaStepException;
 import com.vku.soa.contract.rmi.ServiceBrokerRemote;
+import com.vku.soa.contract.rmi.StorageRemote;
+import com.vku.soa.gateway.audit.AuditLogStore;
+import com.vku.soa.gateway.config.GatewayConfig;
 import com.vku.soa.gateway.metrics.GatewayMetrics;
 import com.vku.soa.gateway.rmi.TopologyManager;
 import com.vku.soa.gateway.saga.NotarySagaOrchestrator;
+import com.vku.soa.gateway.sse.SseBroadcaster;
 import io.javalin.Javalin;
+import io.javalin.config.SizeUnit;
 import io.javalin.http.Context;
 import io.javalin.http.UploadedFile;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
-import java.util.Base64;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 public class GatewayApplication {
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson GSON = new GsonBuilder().serializeNulls().setPrettyPrinting().create();
+    private static final Pattern SHA256_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
+    private static final Pattern SAFE_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
+
+    private record StreamedFile(Path tempPath, long sizeBytes, String sha256Hex) {}
 
     public static void main(String[] args) {
         try {
@@ -28,60 +66,430 @@ public class GatewayApplication {
             int brokerPort = args.length >= 2 ? Integer.parseInt(args[1]) : 1099;
             String gatewayHost = args.length >= 3 ? args[2] : "172.30.192.1";
             int httpPort = args.length >= 4 ? Integer.parseInt(args[3]) : 8080;
+            String gatewayId = "gateway-win-1";
 
             System.setProperty("java.rmi.server.hostname", gatewayHost);
+
+            GatewayConfig cfg = new GatewayConfig();
+            Files.createDirectories(cfg.getTempDir());
 
             Registry registry = LocateRegistry.getRegistry(brokerHost, brokerPort);
             ServiceBrokerRemote broker = (ServiceBrokerRemote) registry.lookup("ServiceBroker");
 
             GatewayMetrics metrics = new GatewayMetrics();
-            TopologyManager topologyManager = new TopologyManager("gateway-win-1", broker);
-            NotarySagaOrchestrator orchestrator = new NotarySagaOrchestrator(broker, metrics);
+            AuditLogStore auditStore = new AuditLogStore(cfg.getAuditLogPath());
+            SseBroadcaster sse = new SseBroadcaster();
+            TopologyManager topology = new TopologyManager(gatewayId, broker, evt -> sse.broadcast("topology", evt));
+            NotarySagaOrchestrator orchestrator = new NotarySagaOrchestrator(broker, metrics, auditStore);
 
-            Javalin app = Javalin.create().start(httpPort);
+            Javalin app = Javalin.create(config -> {
+                config.http.maxRequestSize = 55L * 1024 * 1024;
+                config.jetty.multipartConfig.maxFileSize(52, SizeUnit.MB);
+                config.jetty.multipartConfig.maxTotalRequestSize(55, SizeUnit.MB);
+                config.jetty.multipartConfig.maxInMemoryFileSize(1, SizeUnit.MB);
+                config.jetty.multipartConfig.cacheDirectory(cfg.getTempDir().toString());
+            });
 
+            // Exception mapping for Jetty / multipart size violations -> 413
+            app.exception(IllegalStateException.class, (e, ctx) -> {
+                String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase(Locale.ROOT);
+                if (msg.contains("size") || msg.contains("limit") || msg.contains("exceed") || msg.contains("large")) {
+                    metrics.recordPayload413();
+                    writeError(ctx, 413, "PAYLOAD_TOO_LARGE",
+                            "Tep tai len vuot qua gioi han " + cfg.getMaxFileBytes() + " bytes");
+                } else {
+                    writeError(ctx, 500, "INTERNAL_ERROR", e.getMessage());
+                }
+            });
+
+            app.exception(Exception.class, (e, ctx) -> {
+                String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase(Locale.ROOT);
+                if (msg.contains("maxrequestsize") || msg.contains("exceeds maximum") || msg.contains("payload too large")) {
+                    metrics.recordPayload413();
+                    writeError(ctx, 413, "PAYLOAD_TOO_LARGE",
+                            "Tep tai len vuot qua gioi han " + cfg.getMaxFileBytes() + " bytes");
+                } else {
+                    writeError(ctx, 500, "INTERNAL_ERROR", e.getMessage());
+                }
+            });
+
+            // Global correlation & version headers
             app.before(ctx -> {
                 String cid = ctx.header("X-Correlation-ID");
                 if (cid == null || cid.isBlank()) {
-                    cid = "CID-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+                    cid = "CID-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
                 }
                 ctx.attribute("correlationId", cid);
                 ctx.header("X-Correlation-ID", cid);
-                ctx.contentType("application/json; charset=utf-8");
+                ctx.header("X-Server-API-Version", GatewayConfig.SERVER_API_VERSION);
             });
 
-            // 1. Health check
-            app.get("/api/health", ctx -> {
+            // --- Public routes (never return 401 on invalid key) ---
+            app.get("/api/v2/health", ctx -> {
+                GatewayConfig.ApiClient client = cfg.authenticate(ctx.header("X-Api-Key"));
                 Map<String, Object> health = new LinkedHashMap<>();
                 health.put("status", "UP");
-                health.put("gateway", "gateway-win-1");
-                health.put("broker", brokerHost + ":" + brokerPort);
-                health.put("registeredNodesCount", topologyManager.getNodesSnapshot().size());
-                ctx.result(GSON.toJson(health));
+                health.put("apiVersion", GatewayConfig.SERVER_API_VERSION);
+                health.put("timestampIso", Instant.now().toString());
+                if (client != null && client.role() == ClientRole.ADMIN) {
+                    health.put("gatewayId", gatewayId);
+                    health.put("broker", brokerHost + ":" + brokerPort);
+                    health.put("registeredNodesCount", topology.getNodesSnapshot().size());
+                    health.put("crlVersion", orchestrator.getCrlVersionSafe());
+                }
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(health));
             });
 
-            // 2. Danh sách Node & Sự kiện Topology thời gian thực
-            app.get("/api/nodes", ctx -> {
-                Map<String, Object> payload = new LinkedHashMap<>();
-                payload.put("nodes", topologyManager.getNodesSnapshot());
-                payload.put("recentEvents", topologyManager.getRecentEvents());
-                ctx.result(GSON.toJson(payload));
+            app.get("/api/v2/crypto/public-key", ctx -> {
+                ctx.contentType("application/json; charset=utf-8")
+                        .result(GSON.toJson(orchestrator.getPublicKeyInfo()));
             });
 
-            // 3. Thống kê hiệu năng & Giao dịch Saga
-            app.get("/api/metrics", ctx -> ctx.result(GSON.toJson(metrics.snapshot())));
+            // --- CRL Snapshot (all authenticated roles) ---
+            app.get("/api/v2/revocations/snapshot", ctx -> {
+                if (requireRole(ctx, cfg, metrics, EnumSet.allOf(ClientRole.class)) == null) return;
+                ctx.contentType("application/json; charset=utf-8")
+                        .result(GSON.toJson(orchestrator.getCrlSnapshotCached()));
+            });
 
-            // 4. Công chứng tài liệu phân tán (Multipart hoặc JSON)
-            app.post("/api/notarize", ctx -> handleNotarize(ctx, orchestrator));
+            // --- Requester: Notarize (streaming multipart 50 MiB) ---
+            app.post("/api/v2/documents/notarize", ctx -> {
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.REQUESTER));
+                if (client == null) return;
+                String cid = ctx.attribute("correlationId");
 
-            // 5. Xác minh tính toàn vẹn & Chữ ký số RSA-2048
-            app.post("/api/verify", ctx -> handleVerify(ctx, orchestrator));
+                String ct = ctx.contentType() == null ? "" : ctx.contentType();
+                if (!ct.toLowerCase(Locale.ROOT).contains("multipart/form-data")) {
+                    writeError(ctx, 400, "UNSUPPORTED_CONTENT_TYPE", "Yeu cau multipart/form-data");
+                    return;
+                }
+
+                String author = ctx.formParam("author");
+                if (author == null || author.isBlank()) {
+                    author = client.clientId();
+                } else {
+                    author = author.trim();
+                }
+                if (author.contains("|") || author.length() > 120) {
+                    writeError(ctx, 400, "INVALID_AUTHOR", "Truong author khong chua '|' va toi da 120 ky tu");
+                    return;
+                }
+
+                UploadedFile uploaded = ctx.uploadedFile("file");
+                if (uploaded == null) {
+                    writeError(ctx, 400, "MISSING_FILE", "Thieu truong tep 'file'");
+                    return;
+                }
+
+                StreamedFile streamed = null;
+                try {
+                    streamed = streamToTempAndHash(uploaded.content(), cfg.getTempDir(), cfg.getMaxFileBytes());
+                    if (streamed.sizeBytes() == 0) {
+                        writeError(ctx, 400, "EMPTY_FILE", "Tep tai len rong");
+                        return;
+                    }
+
+                    NotarySagaOrchestrator.SagaExecutionResponse resp = orchestrator.executeNotarizeSagaStream(
+                            cid, ctx.path(), uploaded.filename(), author, client.clientId(),
+                            streamed.tempPath(), streamed.sizeBytes(), streamed.sha256Hex()
+                    );
+                    if (resp.txId != null) {
+                        ctx.header("X-Transaction-ID", resp.txId);
+                    }
+                    AuditEventDTO evt = auditStore.record(cid, client.clientId(), client.role(),
+                            ctx.method().name(), ctx.path(), resp.httpStatus, resp.outcome, resp.detail);
+                    sse.broadcast("audit", evt);
+                    sse.broadcast("metrics", metrics.snapshot());
+
+                    ctx.status(resp.httpStatus)
+                            .contentType("application/json; charset=utf-8")
+                            .result(GSON.toJson(resp.body));
+                } catch (SagaStepException sseEx) {
+                    if (sseEx.getHttpStatusHint() == 413) {
+                        metrics.recordPayload413();
+                    }
+                    writeError(ctx, sseEx.getHttpStatusHint(), sseEx.getErrorCode(), sseEx.getMessage());
+                } finally {
+                    if (streamed != null) {
+                        try { Files.deleteIfExists(streamed.tempPath()); } catch (IOException ignored) {}
+                    }
+                }
+            });
+
+            // --- Requester: list own documents ---
+            app.get("/api/v2/documents", ctx -> {
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.REQUESTER));
+                if (client == null) return;
+                String status = ctx.queryParam("status");
+                int page = parseIntParam(ctx.queryParam("page"), 0);
+                int size = parseIntParam(ctx.queryParam("size"), 20);
+                PageResponse<LedgerEntryDTO> result =
+                        orchestrator.queryLedger(status, client.clientId(), null, null, null, page, size);
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(result));
+            });
+
+            // --- Get document detail ---
+            app.get("/api/v2/documents/{docId}", ctx -> {
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics,
+                        EnumSet.of(ClientRole.REQUESTER, ClientRole.AUDITOR, ClientRole.ADMIN));
+                if (client == null) return;
+                String docId = ctx.pathParam("docId");
+                if (!SAFE_ID_PATTERN.matcher(docId).matches()) {
+                    writeError(ctx, 400, "INVALID_DOC_ID", "docId khong hop le");
+                    return;
+                }
+                LedgerEntryDTO entry = orchestrator.findByDocId(docId);
+                if (entry == null) {
+                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay tai lieu: " + docId);
+                    return;
+                }
+                if (client.role() == ClientRole.REQUESTER && !client.clientId().equals(entry.getOwnerClientId())) {
+                    metrics.recordAuth403();
+                    writeError(ctx, 403, "FORBIDDEN_OWNER", "Ban khong co quyen truy cap tai lieu nay");
+                    return;
+                }
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(entry));
+            });
+
+            // --- HEAD / GET download (chunked 512 KiB from exact storageNodeId) ---
+            app.head("/api/v2/documents/{docId}/download", ctx -> handleDownload(ctx, cfg, metrics, orchestrator, true));
+            app.get("/api/v2/documents/{docId}/download", ctx -> handleDownload(ctx, cfg, metrics, orchestrator, false));
+
+            // --- Receipt detail ---
+            app.get("/api/v2/receipts/{certificateId}", ctx -> {
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.allOf(ClientRole.class));
+                if (client == null) return;
+                String certId = ctx.pathParam("certificateId");
+                LedgerEntryDTO entry = orchestrator.findByCertificateId(certId);
+                if (entry == null) {
+                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay chung thu: " + certId);
+                    return;
+                }
+                if (client.role() == ClientRole.REQUESTER && !client.clientId().equals(entry.getOwnerClientId())) {
+                    metrics.recordAuth403();
+                    writeError(ctx, 403, "FORBIDDEN_OWNER", "Ban khong co quyen truy cap bien lai nay");
+                    return;
+                }
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(entry));
+            });
+
+            // --- Verifier: single & batch ---
+            app.post("/api/v2/verify", ctx -> {
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.VERIFIER));
+                if (client == null) return;
+                String cid = ctx.attribute("correlationId");
+                String sha256Hex;
+
+                String ct = ctx.contentType() == null ? "" : ctx.contentType().toLowerCase(Locale.ROOT);
+                if (ct.contains("multipart/form-data")) {
+                    UploadedFile uploaded = ctx.uploadedFile("file");
+                    if (uploaded == null) {
+                        writeError(ctx, 400, "MISSING_FILE", "Thieu truong tep 'file'");
+                        return;
+                    }
+                    try {
+                        sha256Hex = hashStreamOnly(uploaded.content(), cfg.getMaxFileBytes());
+                    } catch (SagaStepException sseEx) {
+                        if (sseEx.getHttpStatusHint() == 413) metrics.recordPayload413();
+                        writeError(ctx, sseEx.getHttpStatusHint(), sseEx.getErrorCode(), sseEx.getMessage());
+                        return;
+                    }
+                } else {
+                    try {
+                        Map<?, ?> body = GSON.fromJson(ctx.body(), Map.class);
+                        Object raw = body == null ? null : body.get("sha256Hex");
+                        if (raw == null || !SHA256_PATTERN.matcher(raw.toString().trim()).matches()) {
+                            writeError(ctx, 400, "INVALID_HASH", "sha256Hex phai gom dung 64 ky tu hex");
+                            return;
+                        }
+                        sha256Hex = raw.toString().trim().toLowerCase(Locale.ROOT);
+                    } catch (JsonSyntaxException e) {
+                        writeError(ctx, 400, "INVALID_JSON", "JSON khong hop le");
+                        return;
+                    }
+                }
+
+                VerifyResultDTO vr = orchestrator.verifyByHash(cid, sha256Hex);
+                auditStore.record(cid, client.clientId(), client.role(), ctx.method().name(), ctx.path(),
+                        200, "VERIFY_" + vr.getVerificationStatus(), "sha256=" + sha256Hex.substring(0, 12));
+                sse.broadcast("metrics", metrics.snapshot());
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(vr));
+            });
+
+            app.post("/api/v2/verify/batch", ctx -> {
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.VERIFIER));
+                if (client == null) return;
+                String cid = ctx.attribute("correlationId");
+                BatchVerifyRequestDTO req;
+                try {
+                    req = GSON.fromJson(ctx.body(), BatchVerifyRequestDTO.class);
+                } catch (JsonSyntaxException e) {
+                    writeError(ctx, 400, "INVALID_JSON", "JSON khong hop le");
+                    return;
+                }
+                if (req == null || req.getItems() == null || req.getItems().isEmpty()) {
+                    writeError(ctx, 400, "EMPTY_BATCH", "Danh sach items khong duoc rong");
+                    return;
+                }
+                if (req.getItems().size() > 100) {
+                    writeError(ctx, 400, "BATCH_LIMIT_EXCEEDED", "Toi da 100 muc moi lan batch verify");
+                    return;
+                }
+                for (BatchVerifyRequestDTO.Item item : req.getItems()) {
+                    if (item.getSha256Hex() == null || !SHA256_PATTERN.matcher(item.getSha256Hex().trim()).matches()) {
+                        writeError(ctx, 400, "INVALID_HASH", "Moi sha256Hex phai gom dung 64 ky tu hex");
+                        return;
+                    }
+                }
+
+                BatchVerifyResponseDTO resp = orchestrator.verifyBatch(cid, req.getItems());
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(resp));
+            });
+
+            // --- Auditor & Admin: Ledger / Audit ---
+            app.get("/api/v2/ledger", ctx -> {
+                if (requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.AUDITOR, ClientRole.ADMIN)) == null) return;
+                String sha = ctx.queryParam("sha256");
+                if (sha != null && !sha.isBlank()) {
+                    if (!SHA256_PATTERN.matcher(sha.trim()).matches()) {
+                        writeError(ctx, 400, "INVALID_HASH", "sha256 phai gom dung 64 ky tu hex");
+                        return;
+                    }
+                    sha = sha.trim().toLowerCase(Locale.ROOT);
+                }
+                PageResponse<LedgerEntryDTO> page = orchestrator.queryLedger(
+                        ctx.queryParam("status"),
+                        ctx.queryParam("ownerClientId"),
+                        sha,
+                        ctx.queryParam("from"),
+                        ctx.queryParam("to"),
+                        parseIntParam(ctx.queryParam("page"), 0),
+                        parseIntParam(ctx.queryParam("size"), 20)
+                );
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(page));
+            });
+
+            app.get("/api/v2/audit/{correlationId}", ctx -> {
+                if (requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.AUDITOR, ClientRole.ADMIN)) == null) return;
+                String targetCid = ctx.pathParam("correlationId");
+                AuditTrailResponseDTO trail = auditStore.findByCorrelationId(targetCid);
+                if (trail == null) {
+                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay audit cho correlationId: " + targetCid);
+                    return;
+                }
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(trail));
+            });
+
+            // --- Auditor: Revoke Certificate (idempotent + CRL update + SSE) ---
+            app.post("/api/v2/certificates/{certificateId}/revoke", ctx -> {
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.AUDITOR));
+                if (client == null) return;
+                String cid = ctx.attribute("correlationId");
+                String certId = ctx.pathParam("certificateId");
+
+                RevokeCertificateRequestDTO req;
+                try {
+                    req = GSON.fromJson(ctx.body(), RevokeCertificateRequestDTO.class);
+                } catch (JsonSyntaxException e) {
+                    writeError(ctx, 400, "INVALID_JSON", "JSON khong hop le");
+                    return;
+                }
+                String reason = req == null || req.getReason() == null ? "" : req.getReason().trim();
+                if (reason.length() < 5 || reason.length() > 500) {
+                    writeError(ctx, 400, "INVALID_REASON", "reason bat buoc dai tu 5 den 500 ky tu");
+                    return;
+                }
+
+                RevokeCertificateResponseDTO resp =
+                        orchestrator.revokeCertificate(certId, client.clientId(), reason, cid);
+                if (resp == null) {
+                    writeError(ctx, 404, "NOT_FOUND", "Khong tim thay chung thu: " + certId);
+                    return;
+                }
+
+                AuditEventDTO evt = auditStore.record(cid, client.clientId(), client.role(),
+                        ctx.method().name(), ctx.path(), 200,
+                        resp.isAlreadyRevoked() ? "REVOKE_IDEMPOTENT" : "CERT_REVOKED",
+                        "certId=" + certId + " crlV=" + resp.getCrlVersion());
+                sse.broadcast("audit", evt);
+                if (!resp.isAlreadyRevoked()) {
+                    sse.broadcast("revocation", resp);
+                    sse.broadcast("metrics", metrics.snapshot());
+                }
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(resp));
+            });
+
+            // --- Admin: Cluster snapshot, SSE events, Chaos hook ---
+            app.get("/api/v2/admin/cluster", ctx -> {
+                if (requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.ADMIN)) == null) return;
+                ClusterSnapshotDTO snapshot = new ClusterSnapshotDTO(
+                        gatewayId,
+                        topology.getNodesSnapshot(),
+                        topology.getRecentEvents(),
+                        metrics.snapshot(),
+                        orchestrator.getCrlVersionSafe(),
+                        cfg.isChaosEnabled(),
+                        orchestrator.isChaosSagaFailArmed()
+                );
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(snapshot));
+            });
+
+            app.before("/api/v2/admin/events", ctx -> {
+                if (requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.ADMIN)) == null) {
+                ctx.skipRemainingHandlers();
+                }
+            });
+
+            app.sse("/api/v2/admin/events", sseClient -> {
+                ClusterSnapshotDTO snapshot = new ClusterSnapshotDTO(
+                gatewayId,
+                topology.getNodesSnapshot(),
+                topology.getRecentEvents(),
+                metrics.snapshot(),
+                orchestrator.getCrlVersionSafe(),
+                cfg.isChaosEnabled(),
+                orchestrator.isChaosSagaFailArmed()
+                );
+                sse.register(sseClient, snapshot);
+        });
+
+            app.post("/api/v2/admin/chaos/saga-fail", ctx -> {
+                GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.of(ClientRole.ADMIN));
+                if (client == null) return;
+                if (!cfg.isChaosEnabled()) {
+                    metrics.recordAuth403();
+                    writeError(ctx, 403, "CHAOS_DISABLED", "Chaos hook dang bi khoa (soa.chaos.enabled=false)");
+                    return;
+                }
+                ChaosToggleRequestDTO req;
+                try {
+                    req = GSON.fromJson(ctx.body(), ChaosToggleRequestDTO.class);
+                } catch (JsonSyntaxException e) {
+                    writeError(ctx, 400, "INVALID_JSON", "JSON khong hop le");
+                    return;
+                }
+                String mode = req == null || req.getMode() == null ? "OFF" : req.getMode().trim().toUpperCase(Locale.ROOT);
+                if (!"ONCE".equals(mode) && !"OFF".equals(mode)) {
+                    writeError(ctx, 400, "INVALID_MODE", "mode chi chap nhan ONCE hoac OFF");
+                    return;
+                }
+                orchestrator.setChaosSagaFailMode(mode);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("chaosEnabled", true);
+                out.put("chaosSagaFailArmed", orchestrator.isChaosSagaFailArmed());
+                out.put("mode", mode);
+                ctx.contentType("application/json; charset=utf-8").result(GSON.toJson(out));
+            });
+
+            app.start(httpPort);
 
             System.out.println("==========================================================");
-            System.out.println("  SOA API GATEWAY & SAGA ORCHESTRATOR ONLINE");
-            System.out.println("  HTTP/1.1 : http://localhost:" + httpPort);
+            System.out.println("  SOA API GATEWAY v2.0 ONLINE");
+            System.out.println("  HTTP/1.1 : http://localhost:" + httpPort + "/api/v2");
             System.out.println("  RMI Host : " + gatewayHost + " (Callback Enabled)");
             System.out.println("  Broker   : " + brokerHost + ":" + brokerPort);
+            System.out.println("  Max File : " + cfg.getMaxFileBytes() + " bytes");
+            System.out.println("  Chaos    : " + cfg.isChaosEnabled());
             System.out.println("==========================================================");
 
         } catch (Exception e) {
@@ -91,78 +499,155 @@ public class GatewayApplication {
         }
     }
 
-    private static void handleNotarize(Context ctx, NotarySagaOrchestrator orchestrator) {
-        String cid = ctx.attribute("correlationId");
+    private static void handleDownload(Context ctx, GatewayConfig cfg, GatewayMetrics metrics,
+                                       NotarySagaOrchestrator orchestrator, boolean headOnly) throws Exception {
+        GatewayConfig.ApiClient client = requireRole(ctx, cfg, metrics, EnumSet.allOf(ClientRole.class));
+        if (client == null) return;
+        String docId = ctx.pathParam("docId");
+        if (!SAFE_ID_PATTERN.matcher(docId).matches()) {
+            writeError(ctx, 400, "INVALID_DOC_ID", "docId khong hop le");
+            return;
+        }
+        LedgerEntryDTO entry = orchestrator.findByDocId(docId);
+        if (entry == null) {
+            writeError(ctx, 404, "NOT_FOUND", "Khong tim thay tai lieu: " + docId);
+            return;
+        }
+        if (client.role() == ClientRole.REQUESTER && !client.clientId().equals(entry.getOwnerClientId())) {
+            metrics.recordAuth403();
+            writeError(ctx, 403, "FORBIDDEN_OWNER", "Ban khong co quyen tai tai lieu nay");
+            return;
+        }
+
+        StorageRemote storageStub;
         try {
-            String fileName;
-            String author;
-            byte[] fileBytes;
-            boolean simulateFailure;
+            storageStub = orchestrator.resolveStorageById(entry.getStorageNodeId());
+        } catch (SagaStepException sseEx) {
+            writeError(ctx, sseEx.getHttpStatusHint(), sseEx.getErrorCode(), sseEx.getMessage());
+            return;
+        }
+        StorageFileMetaDTO meta = orchestrator.getStorageMeta(storageStub, docId);
+        if (meta == null) {
+            writeError(ctx, 404, "NOT_FOUND", "Tep khong ton tai tren node luu tru");
+            return;
+        }
 
-            String contentType = ctx.contentType() != null ? ctx.contentType() : "";
-            if (contentType.contains("multipart/form-data")) {
-                UploadedFile uploaded = ctx.uploadedFile("file");
-                if (uploaded == null) {
-                    ctx.status(400).result(GSON.toJson(Map.of("error", "Thieu truong tep 'file'")));
-                    return;
-                }
-                fileName = uploaded.filename();
-                author = ctx.formParam("author") != null ? ctx.formParam("author") : "Anonymous";
-                simulateFailure = Boolean.parseBoolean(ctx.formParam("simulateFailure"));
-                fileBytes = uploaded.content().readAllBytes();
-            } else {
-                JsonObject json = GSON.fromJson(ctx.body(), JsonObject.class);
-                fileName = json.has("fileName") ? json.get("fileName").getAsString() : "document.txt";
-                author = json.has("author") ? json.get("author").getAsString() : "Anonymous";
-                simulateFailure = json.has("simulateFailure") && json.get("simulateFailure").getAsBoolean();
-                if (json.has("contentBase64")) {
-                    fileBytes = Base64.getDecoder().decode(json.get("contentBase64").getAsString());
-                } else if (json.has("contentText")) {
-                    fileBytes = json.get("contentText").getAsString().getBytes(StandardCharsets.UTF_8);
-                } else {
-                    ctx.status(400).result(GSON.toJson(Map.of("error", "Thieu noi dung tai lieu")));
-                    return;
+        String rawName = entry.getFileName() == null ? (docId + ".bin") : entry.getFileName();
+        String asciiName = rawName.replaceAll("[^a-zA-Z0-9._-]", "_");
+        String encodedName = URLEncoder.encode(rawName, StandardCharsets.UTF_8).replace("+", "%20");
+
+        ctx.contentType("application/octet-stream");
+        ctx.header("Content-Length", String.valueOf(meta.getByteSize()));
+        ctx.header("ETag", "\"" + entry.getSha256Hex() + "\"");
+        ctx.header("X-File-SHA256", entry.getSha256Hex());
+        ctx.header("X-Document-ID", entry.getDocId());
+        ctx.header("X-Certificate-Status", entry.getStatus().name());
+        ctx.header("Content-Disposition",
+                "attachment; filename=\"" + asciiName + "\"; filename*=UTF-8''" + encodedName);
+
+        if (headOnly) {
+            ctx.status(200);
+            return;
+        }
+
+        ctx.status(200);
+        OutputStream out = ctx.outputStream();
+        long offset = 0L;
+        while (offset < meta.getByteSize()) {
+            byte[] chunk = storageStub.readChunk(docId, offset, GatewayConfig.STREAM_CHUNK_BYTES);
+            if (chunk == null || chunk.length == 0) break;
+            out.write(chunk);
+            offset += chunk.length;
+        }
+        out.flush();
+    }
+
+    private static GatewayConfig.ApiClient requireRole(Context ctx, GatewayConfig cfg,
+                                                       GatewayMetrics metrics, Set<ClientRole> allowed) {
+        String apiKey = ctx.header("X-Api-Key");
+        GatewayConfig.ApiClient client = cfg.authenticate(apiKey);
+        if (client == null) {
+            metrics.recordAuth401();
+            writeError(ctx, 401, "UNAUTHORIZED", "Thieu hoac sai header X-Api-Key");
+            return null;
+        }
+        String clientIdHeader = ctx.header("X-Client-ID");
+        if (clientIdHeader != null && !clientIdHeader.isBlank()
+                && !client.clientId().equals(clientIdHeader.trim())) {
+            metrics.recordAuth403();
+            writeError(ctx, 403, "CLIENT_ID_MISMATCH",
+                    "Header X-Client-ID khong khop voi X-Api-Key");
+            return null;
+        }
+        if (!allowed.contains(client.role())) {
+            metrics.recordAuth403();
+            writeError(ctx, 403, "FORBIDDEN_ROLE",
+                    "Vai tro " + client.role() + " khong duoc phep goi endpoint nay");
+            return null;
+        }
+        return client;
+    }
+
+    private static StreamedFile streamToTempAndHash(InputStream in, Path tempDir, long maxBytes)
+            throws IOException, SagaStepException {
+        Files.createDirectories(tempDir);
+        Path tmp = Files.createTempFile(tempDir, "upload-", ".tmp");
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            long total = 0L;
+            try (DigestInputStream din = new DigestInputStream(in, md);
+                 OutputStream out = Files.newOutputStream(tmp)) {
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                while ((r = din.read(buf)) != -1) {
+                    total += r;
+                    if (total > maxBytes) {
+                        throw new SagaStepException("PAYLOAD_TOO_LARGE", 413,
+                                "Tep tai len vuot qua gioi han " + maxBytes + " bytes");
+                    }
+                    out.write(buf, 0, r);
                 }
             }
-
-            NotarySagaOrchestrator.SagaExecutionResponse response =
-                    orchestrator.executeNotarizeSaga(cid, fileName, author, fileBytes, simulateFailure);
-
-            Object txId = response.body.get("txId");
-            if (txId != null) {
-                ctx.header("X-Transaction-ID", txId.toString());
-            }
-            ctx.status(response.httpStatus).result(GSON.toJson(response.body));
+            return new StreamedFile(tmp, total, HexFormat.of().formatHex(md.digest()));
+        } catch (SagaStepException sse) {
+            Files.deleteIfExists(tmp);
+            throw sse;
         } catch (Exception e) {
-            ctx.status(500).result(GSON.toJson(Map.of("error", "Loi Gateway: " + e.getMessage(), "correlationId", cid)));
+            Files.deleteIfExists(tmp);
+            throw new IOException("Loi doc stream tep: " + e.getMessage(), e);
         }
     }
 
-    private static void handleVerify(Context ctx, NotarySagaOrchestrator orchestrator) {
-        String cid = ctx.attribute("correlationId");
+    private static String hashStreamOnly(InputStream in, long maxBytes) throws IOException, SagaStepException {
         try {
-            byte[] fileBytes;
-            String contentType = ctx.contentType() != null ? ctx.contentType() : "";
-            if (contentType.contains("multipart/form-data")) {
-                UploadedFile uploaded = ctx.uploadedFile("file");
-                if (uploaded == null) {
-                    ctx.status(400).result(GSON.toJson(Map.of("error", "Thieu truong tep 'file'")));
-                    return;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[64 * 1024];
+            long total = 0L;
+            int r;
+            while ((r = in.read(buf)) != -1) {
+                total += r;
+                if (total > maxBytes) {
+                    throw new SagaStepException("PAYLOAD_TOO_LARGE", 413,
+                            "Tep tai len vuot qua gioi han " + maxBytes + " bytes");
                 }
-                fileBytes = uploaded.content().readAllBytes();
-            } else {
-                JsonObject json = GSON.fromJson(ctx.body(), JsonObject.class);
-                if (json.has("contentBase64")) {
-                    fileBytes = Base64.getDecoder().decode(json.get("contentBase64").getAsString());
-                } else {
-                    fileBytes = json.get("contentText").getAsString().getBytes(StandardCharsets.UTF_8);
-                }
+                md.update(buf, 0, r);
             }
-
-            Map<String, Object> result = orchestrator.verifyDocument(cid, fileBytes);
-            ctx.status(200).result(GSON.toJson(result));
+            return HexFormat.of().formatHex(md.digest());
+        } catch (SagaStepException sse) {
+            throw sse;
         } catch (Exception e) {
-            ctx.status(500).result(GSON.toJson(Map.of("error", "Loi xac minh: " + e.getMessage(), "correlationId", cid)));
+            throw new IOException("Loi bam stream tep: " + e.getMessage(), e);
         }
+    }
+
+    private static int parseIntParam(String raw, int def) {
+        if (raw == null || raw.isBlank()) return def;
+        try { return Integer.parseInt(raw.trim()); } catch (NumberFormatException e) { return def; }
+    }
+
+    private static void writeError(Context ctx, int status, String code, String message) {
+        String cid = ctx.attribute("correlationId");
+        ApiErrorDTO err = new ApiErrorDTO(code, message, cid, Instant.now().toString(), ctx.path());
+        ctx.status(status).contentType("application/json; charset=utf-8").result(GSON.toJson(err));
     }
 }

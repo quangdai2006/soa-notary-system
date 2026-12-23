@@ -1,0 +1,15 @@
+# Sao chep file nay thanh client.properties dat cung thu muc voi server-console.jar
+# Luu y: giu client.id=admin-1 de khop API key tren Gateway (tranh 403 CLIENT_ID_MISMATCH)
+server.url=http://127.0.0.1:8080/api/v2
+api.key=adm-1-v2-key
+client.id=admin-1
+display.name=\u0110inh Quang \u0110\u1EA1i
+timeout.ms=15000
+upload.timeout.ms=180000
+sse.enabled=true
+sse.poll.interval.ms=3000
+sse.idle.timeout.ms=25000
+sse.reconnect.base.ms=1500
+sse.reconnect.max.ms=15000
+crl.cache.path=cache/crl-snapshot.json
+public.key.cache.path=cache/server-public-key.json

@@ -1,0 +1,11 @@
+# Sao chep file nay thanh client.properties dat cung thu muc voi verifier.jar
+server.url=http://127.0.0.1:8080/api/v2
+api.key=vrf-phuc20-v2-key
+client.id=Phuc20
+display.name=Phuc20
+timeout.ms=15000
+upload.timeout.ms=180000
+sse.enabled=false
+sse.poll.interval.ms=3000
+crl.cache.path=cache/crl-snapshot.json
+public.key.cache.path=cache/server-public-key.json

@@ -107,6 +107,23 @@ public class ServiceBrokerImpl extends UnicastRemoteObject implements ServiceBro
     }
 
     @Override
+    public PingableServiceRemote lookupServiceById(String serviceName, String nodeId) throws RemoteException {
+        if (serviceName == null || nodeId == null) {
+            return null;
+        }
+        List<RegisteredNode> nodes = registry.get(serviceName);
+        if (nodes == null || nodes.isEmpty()) {
+            return null;
+        }
+        for (RegisteredNode node : nodes) {
+            if (nodeId.equals(node.info.getNodeId()) && "ONLINE".equals(node.info.getStatus())) {
+                return node.stub;
+            }
+        }
+        return null;
+    }
+
+    @Override
     public List<ServiceNodeInfo> listAllNodes() throws RemoteException {
         List<ServiceNodeInfo> snapshot = new ArrayList<>();
         for (CopyOnWriteArrayList<RegisteredNode> nodes : registry.values()) {
